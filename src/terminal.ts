@@ -1,8 +1,11 @@
 // Zero-CDN dark-theme Interactive Judge Terminal for solana-perps-pred-sentinel.
-// Features 1-click view switching across Perps Funding Radar, Prediction Depth Audit,
-// and Cross-Market Divergence + inline SVG charts + 1-click Copy Solana Memo v2 + zero XSS.
+// Features 1-click view switching across Cross-Market Divergence, Perps Pre-Trade Verdict & Radar,
+// Prediction Depth Audit, and Solana Mainnet-Beta L1 JLP/Program Anchor Decoder + Memo v2 + zero XSS.
 
 import {
+  DRIFT_V2_PROGRAM_ID,
+  JUPITER_JLP_POOL_ADDRESS,
+  JUPITER_PERPS_PROGRAM_ID,
   MEMO_PROGRAM_ID,
   READ_ONLY_DISCLAIMER,
   SOLANA_MAINNET,
@@ -19,9 +22,11 @@ import { isFreeDryRun, resolvePayTo, type X402Env } from "./x402.js";
 
 const TOOL_API_PATHS: Record<PaidTool, string> = {
   perps_funding_radar: "/api/perps-funding-radar",
+  perps_pretrade_risk_guard: "/api/pretrade-risk",
   prediction_depth_audit: "/api/prediction-depth-audit",
   cross_market_divergence: "/api/cross-market-divergence",
   market_compare_matrix: "/api/market-compare-matrix",
+  solana_onchain_perps_health: "/api/solana-onchain-perps-health",
 };
 
 /**
@@ -120,7 +125,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
           <strong>${escapeHtml(name)}</strong>
           <span class="badge-price">$${escapeHtml(PRICES[name])} USDC</span>
         </div>
-        <div class="tool-route">POST ${escapeHtml(TOOL_API_PATHS[name])}</div>
+        <div class="tool-route">${name === "perps_pretrade_risk_guard" ? "GET / POST" : "POST"} ${escapeHtml(TOOL_API_PATHS[name])}</div>
         <p class="tool-desc">${escapeHtml(TOOL_DESCRIPTIONS[name])}</p>
       </div>`,
     )
@@ -153,7 +158,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
   a { color: #5eead4; text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1220px; margin: 0 auto; padding: 20px 16px 48px; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 48px; }
   .hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px; }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo { width: 44px; height: 44px; border-radius: 11px; background: linear-gradient(135deg, var(--sol-purple), var(--sol-green)); display: grid; place-items: center; font-family: var(--mono); font-weight: 900; color: #050811; font-size: 14px; }
@@ -161,7 +166,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   .sub { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
   .meta-pills { display: flex; flex-wrap: wrap; gap: 8px; }
   .pill { font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: #a7f3d0; }
-  .disclaimer { background: rgba(153, 69, 255, 0.1); border: 1px solid rgba(20, 241, 149, 0.32); border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #d8e6ff; margin-bottom: 16px; }
+  .disclaimer { background: rgba(153, 69, 255, 0.1); border: 1px solid rgba(20, 241, 149, 0.32); border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #d8e6ff; margin-bottom: 14px; }
+  .l1-banner { background: linear-gradient(135deg, rgba(20, 241, 149, 0.08), rgba(153, 69, 255, 0.12)); border: 1px solid rgba(20, 241, 149, 0.38); border-radius: 12px; padding: 12px 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+  .l1-metrics { display: flex; flex-wrap: wrap; gap: 16px; font-family: var(--mono); font-size: 12px; }
+  .l1-metrics strong { color: var(--sol-green); }
   .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
   .tab-btn { cursor: pointer; border-radius: 9px; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 9px 14px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.01em; }
   .tab-btn.active { background: linear-gradient(135deg, rgba(153,69,255,0.34), rgba(20,241,149,0.22)); border-color: var(--sol-green); color: #fff; }
@@ -173,7 +181,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   button.chip { font-family: var(--mono); padding: 6px 10px; font-size: 11.5px; }
   button.chip.active { border-color: var(--sol-green); background: rgba(20, 241, 149, 0.16); color: #fff; }
   button.chip.trap { border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
-  .grid { display: grid; grid-template-columns: 1.42fr 1fr; gap: 16px; }
+  .grid { display: grid; grid-template-columns: 1.44fr 1fr; gap: 16px; }
   @media (max-width: 940px) { .grid { grid-template-columns: 1fr; } }
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
   .panel h2 { margin: 0 0 10px; font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #99f6e4; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
@@ -182,21 +190,20 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   .kpi { background: #080f1c; border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; }
   .kpi .lbl { font-size: 11px; color: var(--muted); }
   .kpi .val { font-family: var(--mono); font-size: 14px; font-weight: 700; margin-top: 2px; }
-  .risk-LOW { color: var(--ok); }
-  .risk-MEDIUM { color: var(--warn); }
-  .risk-HIGH { color: #fb923c; }
-  .risk-CRITICAL { color: var(--bad); }
+  .risk-LOW, .verdict-SAFE { color: var(--ok); font-weight: 700; }
+  .risk-MEDIUM, .verdict-CAUTION { color: var(--warn); font-weight: 700; }
+  .risk-HIGH { color: #fb923c; font-weight: 700; }
+  .risk-CRITICAL, .verdict-BLOCK { color: var(--bad); font-weight: 700; }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
   .tag { font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 6px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4); color: #fcd34d; }
-  .tag.ok { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
+  .tag.ok { background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.4); color: #86efac; }
+  .tag.bad { background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.48); color: #fca5a5; }
   .tag.sig { background: rgba(153, 69, 255, 0.2); border-color: rgba(20, 241, 149, 0.5); color: #e9d5ff; }
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; }
   pre { background: #060a13; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; color: #c7e0ff; margin: 8px 0 0; max-height: 280px; }
-  .tools-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
-  @media (max-width: 980px) { .tools-grid { grid-template-columns: repeat(2, 1fr); } }
-  @media (max-width: 560px) { .tools-grid { grid-template-columns: 1fr; } }
+  .tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 10px; margin-bottom: 16px; }
   .tool-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
   .tool-top { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 12.5px; gap: 6px; }
   .badge-price { background: rgba(20, 241, 149, 0.14); border: 1px solid rgba(20, 241, 149, 0.45); color: #6ee7b7; padding: 2px 7px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -216,7 +223,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       <div class="logo">SPP</div>
       <div>
         <h1>Solana Perps &amp; Prediction Sentinel Terminal</h1>
-        <p class="sub">Autonomous Solana perpetuals funding/basis arbitrage radar &amp; prediction market orderbook depth/divergence sentinel (x402 v2 Solana USDC + MCP)</p>
+        <p class="sub">Solana Mainnet-Beta L1 JLP/Drift Anchor verifier, SAFE/CAUTION/BLOCK pre-trade risk engine &amp; prediction market divergence sentinel (x402 v2 Solana USDC + MCP)</p>
       </div>
     </div>
     <div class="meta-pills">
@@ -233,12 +240,29 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     &nbsp;|&nbsp; Memo v2: <code>${escapeHtml(MEMO_PROGRAM_ID.slice(0, 10))}...</code>
   </div>
 
+  <section class="l1-banner" id="l1HeroBanner">
+    <div>
+      <div style="font-size:11.5px;color:#99f6e4;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;">
+        Solana Mainnet-Beta L1 Anchor Decoder · Jupiter JLP Pool (${escapeHtml(JUPITER_JLP_POOL_ADDRESS.slice(0, 8))}...)
+      </div>
+      <div class="l1-metrics" id="l1HeroMetrics" style="margin-top:5px;">
+        <span>Loading Solana L1 JLP AUM &amp; Program Telemetry...</span>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+      <button class="primary" id="btnHeroLiveL1">Probe Live Solana L1 RPC</button>
+      <button id="btnHeroOpenTab">Inspect 6 JLP Custodies</button>
+    </div>
+  </section>
+
   <section class="tools-grid">${toolCards}</section>
 
   <nav class="tabs" role="tablist" aria-label="Sentinel analytical views">
     <button class="tab-btn active" data-tab="divergence" id="tabBtnDivergence">1. Cross-Market Divergence (Flagship)</button>
-    <button class="tab-btn" data-tab="perps" id="tabBtnPerps">2. Perps Funding &amp; Basis Radar</button>
-    <button class="tab-btn" data-tab="prediction" id="tabBtnPrediction">3. Prediction Orderbook Depth Audit</button>
+    <button class="tab-btn" data-tab="guard" id="tabBtnGuard">2. Pre-Trade Risk Guard (Leverage &amp; Liq)</button>
+    <button class="tab-btn" data-tab="perps" id="tabBtnPerps">3. Perps Funding &amp; Basis Radar</button>
+    <button class="tab-btn" data-tab="prediction" id="tabBtnPrediction">4. Prediction Orderbook Depth Audit</button>
+    <button class="tab-btn" data-tab="onchain" id="tabBtnOnchain">5. Solana L1 JLP &amp; Program Health</button>
   </nav>
 
   <div class="grid">
@@ -254,6 +278,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
           <button class="chip div-asset active" data-asset="SOL">SOL (Euphoric Perp vs Skeptical Odds)</button>
           <button class="chip div-asset" data-asset="BTC">BTC (Short Crowded vs Bullish Odds)</button>
           <button class="chip div-asset" data-asset="ETH">ETH (Equilibrium)</button>
+          <span class="status">Side:</span>
+          <button class="chip div-side active" data-side="">Neutral</button>
+          <button class="chip div-side" data-side="LONG">LONG</button>
+          <button class="chip div-side" data-side="SHORT">SHORT</button>
           <button class="primary" id="btnCopyMemoMain">Copy Memo v2</button>
         </div>
         <div id="divKpiGrid" class="kpis"></div>
@@ -263,10 +291,42 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
         <p id="divDigestLine" class="status" style="margin-top:8px;"></p>
       </section>
 
-      <!-- VIEW 2: PERPS FUNDING RADAR -->
+      <!-- VIEW 2: PRE-TRADE RISK GUARD (LEVERAGE CAP & LIQUIDATION MARGIN) -->
+      <section class="panel view-pane" id="pane-guard">
+        <h2>
+          <span>Pre-Trade Perpetual Risk Guard · Leverage Cap &amp; Liquidation Safety Margin</span>
+          <span id="guardStatus" class="status">Ready</span>
+        </h2>
+        <div class="toolbar">
+          <span class="status">Perp:</span>
+          <button class="chip guard-sym active" data-sym="SOL-PERP">SOL-PERP</button>
+          <button class="chip guard-sym" data-sym="BTC-PERP">BTC-PERP</button>
+          <button class="chip guard-sym" data-sym="ETH-PERP">ETH-PERP</button>
+          <button class="chip guard-sym" data-sym="WIF-PERP">WIF-PERP</button>
+          <button class="chip trap guard-sym" data-sym="TRAP-PERP">TRAP-PERP</button>
+          <span class="status">Side:</span>
+          <button class="chip guard-side" data-side="">Neutral</button>
+          <button class="chip guard-side active" data-side="LONG">LONG</button>
+          <button class="chip guard-side" data-side="SHORT">SHORT</button>
+          <span class="status">Lev:</span>
+          <button class="chip guard-lev" data-lev="2">2x</button>
+          <button class="chip guard-lev active" data-lev="3">3x</button>
+          <button class="chip guard-lev" data-lev="5">5x</button>
+          <button class="chip guard-lev" data-lev="10">10x</button>
+          <button class="chip trap guard-lev" data-lev="20">20x</button>
+          <button id="btnGuard402">Inspect 402 ($0.01)</button>
+        </div>
+        <div id="guardKpiGrid" class="kpis"></div>
+        <div id="guardBadges" class="tags"></div>
+        <div id="guardSvgBox" class="svg-box"></div>
+        <div id="guardDetailsWrap" style="margin-bottom:10px;"></div>
+        <div id="guardAltsWrap"></div>
+      </section>
+
+      <!-- VIEW 3: PERPS FUNDING RADAR -->
       <section class="panel view-pane" id="pane-perps">
         <h2>
-          <span>Solana Perpetuals Funding APR &amp; Basis Radar</span>
+          <span>Solana Perpetuals Pre-Trade Risk Verdict &amp; Funding Radar</span>
           <span id="perpsStatus" class="status">Ready</span>
         </h2>
         <div class="toolbar">
@@ -275,6 +335,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
           <button class="chip perp-filter" data-sym="BTC">BTC-PERP</button>
           <button class="chip perp-filter" data-sym="WIF">WIF-PERP</button>
           <button class="chip trap perp-filter" data-sym="TRAP">TRAP-PERP (squeeze)</button>
+          <span class="status">Side:</span>
+          <button class="chip perp-side active" data-side="">Neutral</button>
+          <button class="chip perp-side" data-side="LONG">LONG</button>
+          <button class="chip perp-side" data-side="SHORT">SHORT</button>
           <button id="btnLiveCatalog">Live Catalog Fetch</button>
         </div>
         <div id="perpsKpiGrid" class="kpis"></div>
@@ -301,6 +365,29 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
         <div id="predFlags" class="tags"></div>
         <div id="predSvgBox" class="svg-box"></div>
         <div id="predLagWrap"></div>
+      </section>
+
+      <!-- VIEW 4: SOLANA L1 ON-CHAIN PERPS HEALTH -->
+      <section class="panel view-pane" id="pane-onchain">
+        <h2>
+          <span>Solana Mainnet-Beta L1 JLP Pool, 6 Custodies &amp; Program Verifier</span>
+          <span id="onchainStatus" class="status">Ready</span>
+        </h2>
+        <div class="toolbar">
+          <button class="primary" id="btnOnchainSample">Decode Sample Tool ($0)</button>
+          <button id="btnOnchainLive">Live Mainnet-Beta RPC Probe</button>
+          <button id="btnOnchainSummaryOnly">Summary Only (No Custodies)</button>
+          <button id="btnOnchain402">Inspect 402 ($0.01 USDC)</button>
+        </div>
+        <div class="status" style="margin-bottom:8px;">
+          JLP Pool: <code>${escapeHtml(JUPITER_JLP_POOL_ADDRESS)}</code> &nbsp;|&nbsp;
+          Jupiter Perps: <code>${escapeHtml(JUPITER_PERPS_PROGRAM_ID.slice(0, 10))}...</code> &nbsp;|&nbsp;
+          Drift V2: <code>${escapeHtml(DRIFT_V2_PROGRAM_ID.slice(0, 10))}...</code>
+        </div>
+        <div id="onchainKpiGrid" class="kpis"></div>
+        <div id="onchainBadges" class="tags"></div>
+        <div id="onchainProgramsWrap" style="margin-bottom:10px;"></div>
+        <div id="onchainCustodiesWrap"></div>
       </section>
 
       <!-- COMPARE MATRIX PANEL -->
@@ -352,6 +439,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     <a href="/openapi.json">/openapi.json</a>
     <a href="/llms.txt">/llms.txt</a>
     <a href="/health">/health</a>
+    <a href="https://glama.ai/mcp/servers/xgbtxy/solana-perps-pred-sentinel" target="_blank" rel="noopener">Glama MCP Server</a>
     <a href="https://glama.ai/mcp/connectors/io.github.xgbtxy/solana-perps-pred-sentinel" target="_blank" rel="noopener">Glama MCP Connector</a>
     <span>MCP: <code>POST ${escapeHtml(safeOrigin)}/mcp</code></span>
   </footer>
@@ -359,16 +447,23 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
 
 <script>
 (function () {
-  const ORIGIN = ${JSON.stringify(safeOrigin)};
-  const CLAUDE_CFG = ${JSON.stringify(claudeConfig)};
-  const CURSOR_CFG = ${JSON.stringify(cursorConfig)};
-  const CURL_402 = "curl -i -sS -X POST \\"" + ORIGIN + "/api/cross-market-divergence\\" -H \\"Content-Type: application/json\\" -d '{\\"asset\\":\\"SOL\\"}'";
+  const ORIGIN = ${JSON.stringify(safeOrigin).replace(/</g, "\\u003c")};
+  const CLAUDE_CFG = ${JSON.stringify(claudeConfig).replace(/</g, "\\u003c")};
+  const CURSOR_CFG = ${JSON.stringify(cursorConfig).replace(/</g, "\\u003c")};
+  const CURL_402 = "curl -i -sS -X POST \\"" + ORIGIN + "/api/solana-onchain-perps-health\\" -H \\"Content-Type: application/json\\" -d '{}'";
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   const fmtUsd = (n) => "$" + Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 2 });
 
   let latestAttestation = null;
+  let currentDivAsset = "SOL";
+  let currentDivSide = "";
+  let currentGuardSym = "SOL-PERP";
+  let currentGuardSide = "LONG";
+  let currentGuardLev = 3;
+  let currentPerpSym = "";
+  let currentPerpSide = "";
 
   function setMemoPanel(att) {
     if (!att) return;
@@ -396,7 +491,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     const pScore = Number(div.perpsSentimentScore || 0);
     const mScore = Number(div.predictionConvictionScore || 0);
     const center = 260;
-    const scale = 1.65; // 100 pts => 165px
+    const scale = 1.65;
 
     const barRow = (label, score, y, posColor, negColor) => {
       const w = Math.max(3, Math.round(Math.abs(score) * scale));
@@ -421,29 +516,38 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     );
   }
 
-  async function loadDivergence(asset) {
+  async function loadDivergence(asset, sideOverride) {
+    if (asset !== undefined) currentDivAsset = asset;
+    if (sideOverride !== undefined) currentDivSide = sideOverride;
     document.querySelectorAll("button.div-asset").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-asset") === asset);
+      b.classList.toggle("active", b.getAttribute("data-asset") === currentDivAsset);
     });
-    $("divStatus").textContent = "Computing " + asset + " cross-market divergence...";
+    document.querySelectorAll("button.div-side").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-side") === currentDivSide);
+    });
+    $("divStatus").textContent = "Computing " + currentDivAsset + " cross-market divergence...";
     try {
+      const payload = { asset: currentDivAsset };
+      if (currentDivSide) payload.side = currentDivSide;
       const r = await fetch("/api/cross-market-divergence?sample=true", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ asset })
+        body: JSON.stringify(payload)
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
       $("divStatus").textContent = d.perpsLeg.symbol + " vs " + d.predictionLeg.venue + " · " + d.dataSource;
+      const pv = d.divergence.preTradeVerdict;
       $("divKpiGrid").innerHTML = [
         ["Perps Funding APR", (d.perpsLeg.annualizedFundingAprPct >= 0 ? "+" : "") + d.perpsLeg.annualizedFundingAprPct + "% (" + d.perpsLeg.markOracleBasisBps + " bps)"],
         ["Pred Bullish Prob", (d.predictionLeg.assetBullishImpliedProb * 100).toFixed(1) + "% (depth " + fmtUsd(d.predictionLeg.totalExecutableDepthUsd) + ")"],
-        ["Divergence Index", d.divergence.divergenceIndex + "/100 (" + esc(d.divergence.confidence) + ")"]
+        ["Pre-Trade Verdict", "<span class='verdict-" + esc(pv.verdict) + "'>" + esc(pv.verdict) + " (" + pv.preTradeRiskScore + "/100" + (pv.evaluatedSide ? " · " + esc(pv.evaluatedSide) : "") + ")</span>"]
       ].map((p) => "<div class='kpi'><div class='lbl'>" + p[0] + "</div><div class='val'>" + p[1] + "</div></div>").join("");
 
       $("divSignalBanner").innerHTML =
         "<span class='tag sig'>" + esc(d.divergence.perps_vs_prediction_signal) + "</span>" +
         "<span class='tag'>" + esc(d.perpsLeg.carryRegime) + "</span>" +
+        "<span class='tag'>Divergence: " + d.divergence.divergenceIndex + "/100 (" + esc(d.divergence.confidence) + ")</span>" +
         "<span class='tag'>Max Safe Pred Exit: " + fmtUsd(d.predictionLeg.maxSafeExitClipUsd) + "</span>";
 
       $("divSvgBox").innerHTML = renderDivergenceSvg(d.divergence);
@@ -451,6 +555,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       $("divScenarioWrap").innerHTML =
         "<div style='font-size:12.5px;color:#dbeafe;background:#08101f;border:1px solid #1e2e4a;border-radius:8px;padding:10px;'>" +
         "<div><strong>Regime:</strong> " + esc(sc.regimeSummary) + "</div>" +
+        "<div style='margin-top:5px;'><strong>Pre-Trade Risk Alert:</strong> " + esc(pv.crossMarketRiskNote) + "</div>" +
         "<div style='margin-top:5px;'><strong>Perps Note:</strong> " + esc(sc.perpObservation) + "</div>" +
         "<div style='margin-top:5px;'><strong>Prediction Note:</strong> " + esc(sc.predictionObservation) + "</div>" +
         "</div>";
@@ -458,6 +563,97 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       setMemoPanel(d.attestation);
     } catch (e) {
       $("divStatus").textContent = "Error: " + e.message;
+    }
+  }
+
+  function renderGuardFactorSvg(guard) {
+    const fb = (guard && guard.factorBreakdown) || {};
+    const rowsData = [
+      ["Funding Crowding", Number(fb.fundingCrowding || 0), 45],
+      ["Basis Dislocation", Number(fb.basisDislocation || 0), 30],
+      ["Liquidity Fragility", Number(fb.liquidityFragility || 0), 15],
+      ["Turnover Overhang", Number(fb.turnoverOverhang || 0), 10],
+    ];
+    const barW = 280;
+    const rows = rowsData.map((r, i) => {
+      const y = 14 + i * 28;
+      const pct = Math.max(0, Math.min(1, r[1] / r[2]));
+      const w = Math.max(3, Math.round(pct * barW));
+      const color = pct >= 0.7 ? "#ef4444" : pct >= 0.4 ? "#f59e0b" : "#14f195";
+      return (
+        "<text x='6' y='" + (y + 14) + "' fill='#cbd5e1' font-size='11' font-family='monospace'>" + esc(r[0]) + "</text>" +
+        "<rect x='158' y='" + y + "' width='" + barW + "' height='18' rx='4' fill='#111c30'/>" +
+        "<rect x='158' y='" + y + "' width='" + w + "' height='18' rx='4' fill='" + color + "'/>" +
+        "<text x='448' y='" + (y + 14) + "' fill='#e2e8f0' font-size='11' font-family='monospace'>" + r[1] + " / " + r[2] + "</text>"
+      );
+    }).join("");
+    return (
+      "<div class='status' style='margin-bottom:6px;'>4-Factor Pre-Trade Risk Decomposition (Base " + esc(guard.baseMarketRiskScore) + "/100 · Effective <strong>" + esc(guard.effectiveRiskScore) + "/100</strong>)</div>" +
+      "<svg viewBox='0 0 540 130' width='100%' height='130' role='img' aria-label='4-factor pre-trade risk breakdown'>" +
+      rows +
+      "</svg>"
+    );
+  }
+
+  async function loadPretradeGuard(symOverride, sideOverride, levOverride, updateMemo) {
+    if (symOverride !== undefined) currentGuardSym = symOverride;
+    if (sideOverride !== undefined) currentGuardSide = sideOverride;
+    if (levOverride !== undefined) currentGuardLev = Number(levOverride) || 3;
+    document.querySelectorAll("button.guard-sym").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-sym") === currentGuardSym);
+    });
+    document.querySelectorAll("button.guard-side").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-side") === currentGuardSide);
+    });
+    document.querySelectorAll("button.guard-lev").forEach((b) => {
+      b.classList.toggle("active", Number(b.getAttribute("data-lev")) === currentGuardLev);
+    });
+    $("guardStatus").textContent = "Evaluating " + currentGuardSym + " at " + currentGuardLev + "x...";
+    try {
+      const qs = new URLSearchParams({
+        symbol: currentGuardSym,
+        leverage: String(currentGuardLev),
+        notional_usd: "5000",
+        sample: "true",
+      });
+      if (currentGuardSide) qs.set("side", currentGuardSide);
+      const r = await fetch("/api/pretrade-risk?" + qs.toString(), { method: "GET" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      const g = d.guard;
+      const lm = d.liquidationMargin;
+      const ci = d.carryImpact;
+      const er = d.eventRiskContext;
+      $("guardStatus").textContent = d.market.symbol + " · " + (g.evaluatedSide || "NEUTRAL") + " · " + lm.requestedLeverage + "x · " + d.dataSource;
+      $("guardKpiGrid").innerHTML = [
+        ["Guard Verdict / Score", "<span class='verdict-" + esc(g.verdict) + "'>" + esc(g.verdict) + " (" + g.effectiveRiskScore + "/100 · " + esc(g.riskLevel) + ")</span>"],
+        ["Recommended Max Lev", lm.requestedLeverage + "x req vs <strong>" + g.recommendedMaxLeverage + "x max</strong> (" + esc(lm.leverageUtilizationStatus) + ")"],
+        ["Liq Safety Margin", lm.effectiveLiquidationSafetyMarginPct + "% (Est Liq $" + Number(lm.estimatedLiquidationPriceUsd).toLocaleString("en-US", { maximumFractionDigits: 4 }) + " · " + lm.safetyMultipleVs24hMove + "x 24h)"]
+      ].map((p) => "<div class='kpi'><div class='lbl'>" + p[0] + "</div><div class='val'>" + p[1] + "</div></div>").join("");
+
+      const badgeHtml =
+        "<span class='tag " + (g.verdict === "SAFE" ? "ok" : g.verdict === "BLOCK" ? "bad" : "") + "'>L1 Gate: " + esc(d.solanaL1Gate.preTradeGate || "SKIPPED") + "</span>" +
+        "<span class='tag sig'>Event Risk: " + esc(er.divergenceLevel) + "</span>" +
+        "<span class='tag'>Carry (" + fmtUsd(ci.notionalUsd) + "): " + esc(ci.carryDirection) + " (" + (ci.estimated7dFundingUsd >= 0 ? "+" : "") + fmtUsd(ci.estimated7dFundingUsd) + " / 7d)</span>" +
+        (g.flags || []).slice(0, 6).map((f) => "<span class='tag'>" + esc(f) + "</span>").join("");
+      $("guardBadges").innerHTML = badgeHtml;
+      $("guardSvgBox").innerHTML = renderGuardFactorSvg(g);
+      $("guardDetailsWrap").innerHTML =
+        "<div style='font-size:12px;color:#dbeafe;background:#08101f;border:1px solid #1e2e4a;border-radius:8px;padding:10px;'>" +
+        "<div><strong>Guard Advisory:</strong> " + esc(g.advisory) + "</div>" +
+        "<div style='margin-top:5px;'><strong>Margin Math:</strong> Init " + lm.initialMarginPct + "% - MMR " + lm.maintenanceMarginPct + "% - Basis " + lm.basisDragPct + "% - 7d Funding " + lm.adverse7dFundingDragPct + "% = <strong>" + lm.effectiveLiquidationSafetyMarginPct + "% (" + lm.liquidationBufferBps + " bps)</strong></div>" +
+        "<div style='margin-top:5px;'><strong>Prediction Event Cross-Check:</strong> " + esc(er.hedgeNote) + "</div>" +
+        "</div>";
+
+      const altRows = (d.alternatives || []).map((a) => (
+        "<tr><td>" + esc(a.symbol) + "</td><td>" + (a.annualizedFundingAprPct >= 0 ? "+" : "") + a.annualizedFundingAprPct + "%</td><td>" + a.markOracleBasisBps + " bps</td><td>" + a.recommendedMaxLeverage + "x</td><td class='verdict-" + esc(a.verdict) + "'>" + esc(a.verdict) + " (" + a.preTradeRiskScore + ")</td></tr>"
+      )).join("");
+      $("guardAltsWrap").innerHTML =
+        "<div class='status' style='margin-bottom:5px;'>Safer Solana Perp Alternatives (ranked by pre-trade risk score)</div>" +
+        "<table><thead><tr><th>Alternative</th><th>Funding APR</th><th>Basis</th><th>Max Lev</th><th>Verdict</th></tr></thead><tbody>" + (altRows || "<tr><td colspan='5'>None</td></tr>") + "</tbody></table>";
+      if (updateMemo !== false) setMemoPanel(d.attestation);
+    } catch (e) {
+      $("guardStatus").textContent = "Error: " + e.message;
     }
   }
 
@@ -472,17 +668,17 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       const w = Math.max(3, Math.min(halfW, Math.round((Math.abs(apr) / maxApr) * halfW)));
       const x = apr >= 0 ? center : center - w;
       const y = 14 + idx * 28;
-      const color = it.squeezeRiskScore >= 75 ? "#ef4444" : apr >= 0 ? "#14f195" : "#a855f7";
+      const color = it.verdict === "BLOCK" ? "#ef4444" : it.verdict === "CAUTION" ? "#f59e0b" : apr >= 0 ? "#14f195" : "#a855f7";
       return (
         "<text x='6' y='" + (y + 14) + "' fill='#cbd5e1' font-size='11' font-family='monospace'>" + esc(it.symbol) + "</text>" +
         "<rect x='" + (center - halfW) + "' y='" + y + "' width='" + (halfW * 2) + "' height='18' rx='3' fill='#111c30'/>" +
         "<rect x='" + x + "' y='" + y + "' width='" + w + "' height='18' rx='3' fill='" + color + "'/>" +
-        "<text x='400' y='" + (y + 14) + "' fill='#e2e8f0' font-size='11' font-family='monospace'>" + (apr >= 0 ? "+" : "") + apr.toFixed(1) + "% · " + it.markOracleBasisBps + " bps</text>"
+        "<text x='400' y='" + (y + 14) + "' fill='#e2e8f0' font-size='11' font-family='monospace'>" + (apr >= 0 ? "+" : "") + apr.toFixed(1) + "% · " + esc(it.verdict) + "</text>"
       );
     }).join("");
     const h = 22 + top.length * 28;
     return (
-      "<div class='status' style='margin-bottom:6px;'>Annualized Funding APR &amp; Mark-Oracle Basis (Green = +Longs Pay Shorts, Purple = -Shorts Pay Longs)</div>" +
+      "<div class='status' style='margin-bottom:6px;'>Annualized Funding APR &amp; Pre-Trade Verdict (Green=SAFE, Amber=CAUTION, Red=BLOCK)</div>" +
       "<svg viewBox='0 0 540 " + h + "' width='100%' height='" + h + "' role='img' aria-label='Solana perpetuals funding APR bar chart'>" +
       rows +
       "<line x1='" + center + "' y1='8' x2='" + center + "' y2='" + (h - 6) + "' stroke='#94a3b8' stroke-dasharray='3 3' stroke-width='1.2'/>" +
@@ -490,13 +686,20 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     );
   }
 
-  async function loadPerpsRadar(symbolFilter) {
+  async function loadPerpsRadar(symbolFilter, sideOverride, updateMemo) {
+    if (symbolFilter !== undefined) currentPerpSym = symbolFilter;
+    if (sideOverride !== undefined) currentPerpSide = sideOverride;
     document.querySelectorAll("button.perp-filter").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-sym") === symbolFilter);
+      b.classList.toggle("active", b.getAttribute("data-sym") === currentPerpSym);
+    });
+    document.querySelectorAll("button.perp-side").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-side") === currentPerpSide);
     });
     $("perpsStatus").textContent = "Scanning Solana perps...";
     try {
-      const body = symbolFilter ? { symbol: symbolFilter } : {};
+      const body = {};
+      if (currentPerpSym) body.symbol = currentPerpSym;
+      if (currentPerpSide) body.side = currentPerpSide;
       const r = await fetch("/api/perps-funding-radar?sample=true", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -504,20 +707,25 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
-      $("perpsStatus").textContent = d.summary.matchedCount + " markets · " + d.dataSource;
+      $("perpsStatus").textContent = d.summary.matchedCount + " markets · " + (d.summary.evaluatedSide || "NEUTRAL") + " · " + d.dataSource;
       $("perpsKpiGrid").innerHTML = [
-        ["Top |Carry APR|", d.summary.topAbsCarryAprPct + "%"],
-        ["Max |Basis|", d.summary.maxAbsBasisBps + " bps"],
-        ["Crowding (L / S)", d.summary.longCrowdedCount + " Long / " + d.summary.shortCrowdedCount + " Short"]
+        ["Top |Carry APR|", d.summary.topAbsCarryAprPct + "% (" + d.summary.maxAbsBasisBps + " bps)"],
+        ["Crowding (L / S)", d.summary.longCrowdedCount + " Long / " + d.summary.shortCrowdedCount + " Short"],
+        ["Verdicts (S/C/B)", d.summary.safeCount + " SAFE · " + d.summary.cautionCount + " CAUTION · " + d.summary.blockCount + " BLOCK"]
       ].map((p) => "<div class='kpi'><div class='lbl'>" + p[0] + "</div><div class='val'>" + p[1] + "</div></div>").join("");
 
       $("perpsSvgBox").innerHTML = renderPerpsSvg(d.items);
-      const rows = (d.items || []).map((m) => (
-        "<tr><td>" + esc(m.symbol) + "</td><td>$" + Number(m.markPriceUsd).toLocaleString("en-US", { maximumFractionDigits: 4 }) + "</td><td>" + (m.annualizedFundingAprPct >= 0 ? "+" : "") + m.annualizedFundingAprPct + "%</td><td>" + m.markOracleBasisBps + " bps</td><td>" + fmtUsd(m.openInterestUsd) + "</td><td class='risk-" + esc(m.riskLevel) + "'>" + m.squeezeRiskScore + " (" + esc(m.riskLevel) + ")</td></tr>"
-      )).join("");
+      const rows = (d.items || []).map((m) => {
+        const fb = m.factorBreakdown || {};
+        const fStr = [fb.fundingCrowding, fb.basisDislocation, fb.liquidityFragility, fb.turnoverOverhang].join("/");
+        return (
+          "<tr><td>" + esc(m.symbol) + "</td><td>$" + Number(m.markPriceUsd).toLocaleString("en-US", { maximumFractionDigits: 4 }) + "</td><td>" + (m.annualizedFundingAprPct >= 0 ? "+" : "") + m.annualizedFundingAprPct + "%</td><td>" + m.markOracleBasisBps + " bps</td><td>" + esc(fStr) + "</td><td class='verdict-" + esc(m.verdict) + "'>" + esc(m.verdict) + " (" + m.preTradeRiskScore + ")</td></tr>"
+        );
+      }).join("");
+      const leadNote = d.items && d.items[0] ? "<p class='status' style='margin-top:8px;'>" + esc(d.items[0].directionalAdvisory) + "</p>" : "";
       $("perpsTableWrap").innerHTML =
-        "<table><thead><tr><th>Perp</th><th>Mark</th><th>Funding APR</th><th>Basis</th><th>Open Interest</th><th>Squeeze Risk</th></tr></thead><tbody>" + (rows || "<tr><td colspan='6'>No matches</td></tr>") + "</tbody></table>";
-      setMemoPanel(d.attestation);
+        "<table><thead><tr><th>Perp</th><th>Mark</th><th>Funding APR</th><th>Basis</th><th>4-Factor (F/B/L/O)</th><th>Pre-Trade Verdict</th></tr></thead><tbody>" + (rows || "<tr><td colspan='6'>No matches</td></tr>") + "</tbody></table>" + leadNote;
+      if (updateMemo !== false) setMemoPanel(d.attestation);
     } catch (e) {
       $("perpsStatus").textContent = "Error: " + e.message;
     }
@@ -552,7 +760,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     );
   }
 
-  async function loadPredictionAudit(slug) {
+  async function loadPredictionAudit(slug, updateMemo) {
     $("predInput").value = slug;
     document.querySelectorAll("button.pred-chip").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-slug") === slug);
@@ -567,7 +775,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
       $("predStatus").textContent = d.market.venue + " · " + d.market.slug;
-      const riskCls = "risk-" + d.risk.level;
+      const riskCls = "risk-" + esc(d.risk.level);
       $("predKpiGrid").innerHTML = [
         ["Mid Prob / Spread", (d.pricing.midPrice * 100).toFixed(1) + "% / " + d.pricing.bidAskSpreadBps + " bps"],
         ["Real vs Paper Liq", fmtUsd(d.liquidity.totalExecutableDepthUsd) + " (" + d.liquidity.paperVsRealRatio + "x paper)"],
@@ -581,13 +789,13 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       $("predSvgBox").innerHTML = renderPredSlippageSvg(d);
       $("predLagWrap").innerHTML =
         "<div class='status'><strong>Question:</strong> " + esc(d.market.question) + "<br/><strong>Resolution Radar:</strong> " + esc(d.resolutionLag.advisory) + "</div>";
-      setMemoPanel(d.attestation);
+      if (updateMemo !== false) setMemoPanel(d.attestation);
     } catch (e) {
       $("predStatus").textContent = "Error: " + e.message;
     }
   }
 
-  async function runCompare(targets) {
+  async function runCompare(targets, updateMemo) {
     $("compareStatus").textContent = "Comparing " + targets.join(", ") + "...";
     try {
       const r = await fetch("/api/market-compare-matrix?sample=true", {
@@ -604,35 +812,113 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       $("compareWrap").innerHTML =
         "<table><thead><tr><th>Rank</th><th>Target</th><th>Type</th><th>Verified Liq</th><th>$1k Slip</th><th>Risk</th></tr></thead><tbody>" + rows + "</tbody></table>" +
         "<p class='status' style='margin-top:8px;'>Highest Risk Warning: <strong>" + esc(d.highestRiskWarning.targetId) + "</strong> — " + esc(d.highestRiskWarning.summary) + "</p>";
-      setMemoPanel(d.attestation);
+      if (updateMemo !== false) setMemoPanel(d.attestation);
     } catch (e) {
       $("compareStatus").textContent = "Error: " + e.message;
     }
   }
 
-  async function loadLiveCatalog() {
-    $("perpsStatus").textContent = "Fetching live Solana perps & prediction catalog...";
+  function renderOnchainData(d, sourceLabel) {
+    const ch = d.chain || {};
+    const pool = d.jlpPool || {};
+    const progs = d.programs || [];
+    const custs = pool.custodies || [];
+
+    $("l1HeroMetrics").innerHTML =
+      "<span>Slot: <strong>" + Number(ch.slot || 0).toLocaleString("en-US") + "</strong> (Epoch " + esc(ch.epoch) + ")</span>" +
+      "<span>JLP On-Chain AUM: <strong>" + fmtUsd(pool.aumUsd) + "</strong></span>" +
+      "<span>Custodies: <strong>" + esc(pool.custodyCount) + " verified</strong></span>" +
+      "<span>Gate: <strong class='verdict-" + esc(d.preTradeGate) + "'>" + esc(d.preTradeGate) + " (" + esc(d.l1Status) + ")</strong></span>" +
+      "<span>Mode: <code>" + esc(sourceLabel || d.dataSource) + "</code></span>";
+
+    $("onchainStatus").textContent = String(d.l1Status || "") + " · Slot " + Number(ch.slot || 0).toLocaleString("en-US") + " · " + String(sourceLabel || d.dataSource || "");
+    $("onchainKpiGrid").innerHTML = [
+      ["Jupiter JLP Pool AUM", fmtUsd(pool.aumUsd)],
+      ["Solana Slot / Epoch", Number(ch.slot || 0).toLocaleString("en-US") + " / " + esc(ch.epoch) + " (" + Number(ch.epochProgressPct || 0) + "%)"],
+      ["Fail-Closed Gate", "<span class='verdict-" + esc(d.preTradeGate) + "'>" + esc(d.preTradeGate) + (d.failClosed ? " (FAIL-CLOSED)" : " (VERIFIED)") + "</span>"]
+    ].map((p) => "<div class='kpi'><div class='lbl'>" + p[0] + "</div><div class='val'>" + p[1] + "</div></div>").join("");
+
+    $("onchainBadges").innerHTML =
+      "<span class='tag " + (d.degraded ? "bad" : "ok") + "'>" + esc(d.l1Status) + "</span>" +
+      "<span class='tag sig'>Stable Vault Reserve: " + fmtUsd(pool.stableCustodyVaultUsd) + "</span>" +
+      "<span class='tag'>" + esc(pool.custodyCount) + " Anchor Custodies</span>" +
+      (d.degradationReason ? "<span class='tag bad'>" + esc(d.degradationReason) + "</span>" : "");
+
+    const pRows = progs.map((p) => (
+      "<tr><td>" + esc(p.name) + "</td><td><code>" + esc(p.programId) + "</code></td><td class='" + (p.executable ? "verdict-SAFE" : "verdict-BLOCK") + "'>" + (p.executable ? "executable: true" : "executable: false") + "</td><td>" + (p.stateAccount ? (p.stateAccount.ownerVerified ? "PDA Verified (" + p.stateAccount.dataBytes + " B)" : "Unverified") : "Program Root") + "</td></tr>"
+    )).join("");
+    $("onchainProgramsWrap").innerHTML =
+      "<table><thead><tr><th>On-Chain Program</th><th>Program ID</th><th>L1 Executable</th><th>State Verification</th></tr></thead><tbody>" + pRows + "</tbody></table>";
+
+    if (!custs.length) {
+      $("onchainCustodiesWrap").innerHTML = "<div class='status'>Custody details omitted (include_custodies=false). Pool custodyCount = " + esc(pool.custodyCount) + ".</div>";
+    } else {
+      const cRows = custs.map((c) => (
+        "<tr><td><strong>" + esc(c.symbol) + "</strong>" + (c.isStable ? " <span class='status'>(stable)</span>" : "") + "</td><td><code>" + esc(c.address.slice(0, 8)) + "...</code></td><td>" + esc(c.decimals) + "</td><td>" + (c.vaultTokenBalance != null ? Number(c.vaultTokenBalance).toLocaleString("en-US", { maximumFractionDigits: 4 }) : "N/A") + "</td><td class='" + (c.poolVerified && c.vaultMintVerified ? "verdict-SAFE" : "verdict-BLOCK") + "'>" + (c.poolVerified && c.vaultMintVerified ? "Pool+Mint OK" : "MISMATCH") + "</td></tr>"
+      )).join("");
+      $("onchainCustodiesWrap").innerHTML =
+        "<table><thead><tr><th>Asset</th><th>Custody PDA</th><th>Decimals</th><th>SPL Vault Balance</th><th>Anchor Integrity</th></tr></thead><tbody>" + cRows + "</tbody></table>";
+    }
+  }
+
+  async function loadOnchainSample(includeCustodies, updateMemo) {
+    $("onchainStatus").textContent = "Decoding Solana L1 JLP Pool & Custody Anchor accounts...";
+    try {
+      const r = await fetch("/api/solana-onchain-perps-health?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ include_custodies: includeCustodies })
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      renderOnchainData(d, d.dataSource);
+      if (updateMemo !== false) setMemoPanel(d.attestation);
+    } catch (e) {
+      $("onchainStatus").textContent = "Error: " + e.message;
+    }
+  }
+
+  async function loadLiveCatalog(switchToOnchain) {
+    $("perpsStatus").textContent = "Fetching live Solana L1 RPC, perps & prediction catalog...";
+    $("onchainStatus").textContent = "Probing live Solana Mainnet-Beta L1 RPC...";
+    if (switchToOnchain) switchTab("onchain");
     try {
       const r = await fetch("/api/catalog");
       const j = await r.json();
       $("perpsStatus").textContent = "Live catalog: " + j.perpsCount + " perps (" + j.perpsSource + ") + " + j.predictionsCount + " pred (" + j.predictionsSource + ")";
+      if (j.solanaL1) {
+        renderOnchainData({
+          l1Status: j.solanaL1.l1Status,
+          preTradeGate: j.solanaL1.preTradeGate,
+          degraded: j.solanaL1.degraded,
+          failClosed: j.solanaL1.failClosed,
+          degradationReason: j.solanaL1.degradationReason || null,
+          dataSource: j.onchainSource,
+          chain: j.solanaL1.chain,
+          programs: j.solanaL1.programs,
+          jlpPool: j.solanaL1.jlpPool
+        }, "catalog:" + j.onchainSource);
+      }
       $("configOutput").textContent = JSON.stringify(j, null, 2);
     } catch (e) {
       $("perpsStatus").textContent = "Error: " + e.message;
+      $("onchainStatus").textContent = "Error: " + e.message;
     }
   }
 
-  async function inspect402() {
-    $("configOutput").textContent = "Requesting live HTTP 402 Solana-USDC challenge...";
+  async function inspect402(targetPath, targetBody) {
+    const routePath = targetPath || "/api/cross-market-divergence";
+    const reqBody = targetBody || { asset: "SOL" };
+    $("configOutput").textContent = "Requesting live HTTP 402 Solana-USDC challenge on " + routePath + "...";
     try {
-      const r = await fetch("/api/cross-market-divergence", {
+      const r = await fetch(routePath, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ asset: "SOL" })
+        body: JSON.stringify(reqBody)
       });
       const hdr = r.headers.get("PAYMENT-REQUIRED");
       const body = await r.json();
-      $("configOutput").textContent = JSON.stringify({ httpStatus: r.status, hasPaymentRequiredHeader: !!hdr, challenge: body }, null, 2);
+      $("configOutput").textContent = JSON.stringify({ httpStatus: r.status, route: routePath, hasPaymentRequiredHeader: !!hdr, challenge: body }, null, 2);
     } catch (e) {
       $("configOutput").textContent = "Error: " + e.message;
     }
@@ -642,17 +928,39 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
   });
   document.querySelectorAll("button.div-asset").forEach((btn) => {
-    btn.addEventListener("click", () => loadDivergence(btn.getAttribute("data-asset")));
+    btn.addEventListener("click", () => loadDivergence(btn.getAttribute("data-asset"), undefined));
   });
+  document.querySelectorAll("button.div-side").forEach((btn) => {
+    btn.addEventListener("click", () => loadDivergence(undefined, btn.getAttribute("data-side")));
+  });
+  document.querySelectorAll("button.guard-sym").forEach((btn) => {
+    btn.addEventListener("click", () => loadPretradeGuard(btn.getAttribute("data-sym"), undefined, undefined));
+  });
+  document.querySelectorAll("button.guard-side").forEach((btn) => {
+    btn.addEventListener("click", () => loadPretradeGuard(undefined, btn.getAttribute("data-side"), undefined));
+  });
+  document.querySelectorAll("button.guard-lev").forEach((btn) => {
+    btn.addEventListener("click", () => loadPretradeGuard(undefined, undefined, btn.getAttribute("data-lev")));
+  });
+  $("btnGuard402").addEventListener("click", () => inspect402("/api/pretrade-risk", { symbol: currentGuardSym, leverage: currentGuardLev }));
   document.querySelectorAll("button.perp-filter").forEach((btn) => {
-    btn.addEventListener("click", () => loadPerpsRadar(btn.getAttribute("data-sym")));
+    btn.addEventListener("click", () => loadPerpsRadar(btn.getAttribute("data-sym"), undefined));
+  });
+  document.querySelectorAll("button.perp-side").forEach((btn) => {
+    btn.addEventListener("click", () => loadPerpsRadar(undefined, btn.getAttribute("data-side")));
   });
   document.querySelectorAll("button.pred-chip").forEach((btn) => {
     btn.addEventListener("click", () => loadPredictionAudit(btn.getAttribute("data-slug")));
   });
 
   $("btnPredAudit").addEventListener("click", () => loadPredictionAudit($("predInput").value.trim() || "sol-above-80-dec"));
-  $("btnLiveCatalog").addEventListener("click", () => loadLiveCatalog());
+  $("btnLiveCatalog").addEventListener("click", () => loadLiveCatalog(false));
+  $("btnHeroLiveL1").addEventListener("click", () => loadLiveCatalog(true));
+  $("btnHeroOpenTab").addEventListener("click", () => switchTab("onchain"));
+  $("btnOnchainSample").addEventListener("click", () => loadOnchainSample(true));
+  $("btnOnchainSummaryOnly").addEventListener("click", () => loadOnchainSample(false));
+  $("btnOnchainLive").addEventListener("click", () => loadLiveCatalog(false));
+  $("btnOnchain402").addEventListener("click", () => inspect402("/api/solana-onchain-perps-health", {}));
   $("btnCompareMixed").addEventListener("click", () => runCompare(["SOL-PERP", "BTC-PERP", "sol-above-80-dec", "thin-meme-pred-trap"]));
   $("btnCompareUnsafe").addEventListener("click", () => runCompare(["TRAP-PERP", "thin-meme-pred-trap", "sol-etf-lag-trap"]));
   $("btnCopyMemoMain").addEventListener("click", () => {
@@ -666,13 +974,15 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   });
   $("btnCopyClaude").addEventListener("click", () => copyText(CLAUDE_CFG, "configOutput"));
   $("btnCopyCursor").addEventListener("click", () => copyText(CURSOR_CFG, "configOutput"));
-  $("btnInspect402").addEventListener("click", () => inspect402());
+  $("btnInspect402").addEventListener("click", () => inspect402("/api/cross-market-divergence", { asset: "SOL" }));
   $("btnCopyCurl").addEventListener("click", () => copyText(CURL_402, "configOutput"));
 
-  loadDivergence("SOL");
-  loadPerpsRadar("");
-  loadPredictionAudit("sol-above-80-dec");
-  runCompare(["SOL-PERP", "BTC-PERP", "sol-above-80-dec", "thin-meme-pred-trap"]);
+  loadDivergence("SOL", "");
+  loadPretradeGuard("SOL-PERP", "LONG", 3, false);
+  loadOnchainSample(true, false);
+  loadPerpsRadar("", "", false);
+  loadPredictionAudit("sol-above-80-dec", false);
+  runCompare(["SOL-PERP", "BTC-PERP", "sol-above-80-dec", "thin-meme-pred-trap"], false);
 })();
 </script>
 </body>

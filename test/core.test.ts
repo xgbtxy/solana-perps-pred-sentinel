@@ -4,18 +4,34 @@ import {
   auditPredictionDepth,
   buildMarketCompareMatrix,
   buildPerpsFundingRadar,
+  buildPerpsPreTradeRiskGuard,
   computeCrossMarketDivergence,
   computeMaxSafeClipUsd,
+  computeRecommendedMaxLeverage,
   SAFE_SLIPPAGE_BUDGET_BPS,
   walkOrderbookUsd,
 } from "../src/core/analytics";
 import {
   createFixtureFetch,
   FIXTURE_NOW_MS,
+  FIXTURE_ONCHAIN_SNAPSHOT,
   FIXTURE_PERPS,
   FIXTURE_PREDICTIONS,
 } from "../src/core/fixtures";
 import { buildMemoAttestation, canonicalJson, sha256Hex } from "../src/core/memo";
+import {
+  clearOnchainCache,
+  decodeBase58,
+  decodeCustodyAccount,
+  decodeJlpPoolAccount,
+  decodeSplTokenVaultBalance,
+  encodeBase58,
+  encodeCustodyAccountBase64,
+  encodeJlpPoolAccountBase64,
+  encodeSplTokenVaultBase64,
+  fetchSolanaOnchainHealth,
+  redactRpcEndpoint,
+} from "../src/core/onchain";
 import {
   clearPerpsCache,
   fetchSolanaPerps,
@@ -29,12 +45,19 @@ import {
   hydratePredictionOrderbook,
   normalizeOrderbookLevels,
 } from "../src/core/prediction";
-import { MEMO_PROGRAM_ID, SOLANA_USDC_MINT } from "../src/core/types";
+import {
+  DRIFT_V2_PROGRAM_ID,
+  JUPITER_JLP_POOL_ADDRESS,
+  JUPITER_PERPS_PROGRAM_ID,
+  MEMO_PROGRAM_ID,
+  SOLANA_USDC_MINT,
+} from "../src/core/types";
 import { isValidSolanaAddress, usdToAtomic } from "../src/x402";
 
 beforeEach(() => {
   clearPerpsCache();
   clearPredictionCache();
+  clearOnchainCache();
 });
 
 describe("Core Quantitative Math, Microstructure, Fallbacks & Solana Memo v2", () => {
@@ -353,5 +376,464 @@ describe("Core Quantitative Math, Microstructure, Fallbacks & Solana Memo v2", (
     expect(unsafe.noSafePick).toBe(true);
     expect(unsafe.recommendedPick).toBeNull();
     expect(unsafe.attestation.instruction.dataUtf8).toContain("NO_SAFE_PICK");
+  });
+
+  it("21. decodes Anchor JLP Pool u128 AUM, Custody headers & SPL Token vaults and rejects corrupt bytes", () => {
+    for (const pk of [
+      "11111111111111111111111111111111",
+      JUPITER_JLP_POOL_ADDRESS,
+      JUPITER_PERPS_PROGRAM_ID,
+      DRIFT_V2_PROGRAM_ID,
+      SOLANA_USDC_MINT,
+    ]) {
+      expect(encodeBase58(decodeBase58(pk, 32))).toBe(pk);
+    }
+
+    const custAddrs = FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies.map((c) => c.address);
+    const poolB64 = encodeJlpPoolAccountBase64({
+      name: "Pool",
+      custodyAddresses: custAddrs,
+      aumUsdRaw: 580_849_897_380_000n,
+    });
+    const decodedPool = decodeJlpPoolAccount(poolB64);
+    expect(decodedPool.name).toBe("Pool");
+    expect(decodedPool.custodyCount).toBe(6);
+    expect(decodedPool.custodyAddresses).toEqual(custAddrs);
+    expect(decodedPool.aumUsd).toBe(580_849_897.38);
+
+    // Also test full u128 high-word decoding (> 2^64 micro-USD)
+    const hugeRaw = (1n << 64n) + 500_000_000n;
+    const hugePool = decodeJlpPoolAccount(
+      encodeJlpPoolAccountBase64({ name: "Pool", custodyAddresses: [custAddrs[0]], aumUsdRaw: hugeRaw }),
+    );
+    expect(hugePool.aumUsdRaw).toBe(hugeRaw.toString());
+    expect(hugePool.aumUsd).toBeGreaterThan(1e13);
+
+    // Custody header verification + spoofed pool detection
+    const solCust = FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies[0];
+    const validCust = decodeCustodyAccount(
+      solCust.address,
+      encodeCustodyAccountBase64({
+        poolAddress: JUPITER_JLP_POOL_ADDRESS,
+        mint: solCust.mint,
+        tokenAccount: solCust.tokenAccount,
+        decimals: 9,
+        isStable: false,
+      }),
+      solCust.lamports,
+    );
+    expect(validCust.symbol).toBe("SOL");
+    expect(validCust.poolVerified).toBe(true);
+    expect(validCust.decimals).toBe(9);
+    expect(validCust.isStable).toBe(false);
+
+    const spoofedCust = decodeCustodyAccount(
+      solCust.address,
+      encodeCustodyAccountBase64({
+        poolAddress: "11111111111111111111111111111111",
+        mint: solCust.mint,
+        tokenAccount: solCust.tokenAccount,
+        decimals: 9,
+        isStable: false,
+      }),
+    );
+    expect(spoofedCust.poolVerified).toBe(false);
+
+    // SPL Token Vault balance + mint verification
+    const usdcCust = FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies[3];
+    const vaultOk = decodeSplTokenVaultBalance(
+      encodeSplTokenVaultBase64({ mint: usdcCust.mint, rawAmount: 97_657_376_388_700n }),
+      6,
+      usdcCust.mint,
+    );
+    expect(vaultOk.vaultMintVerified).toBe(true);
+    expect(vaultOk.uiAmount).toBe(97_657_376.3887);
+
+    const vaultWrongMint = decodeSplTokenVaultBalance(
+      encodeSplTokenVaultBase64({ mint: solCust.mint, rawAmount: 1_000_000n }),
+      6,
+      usdcCust.mint,
+    );
+    expect(vaultWrongMint.vaultMintVerified).toBe(false);
+
+    // Truncated / malformed binary account buffers & bad 8B Anchor discriminators must fail cleanly
+    expect(() => decodeJlpPoolAccount(new Uint8Array(16))).toThrow();
+    expect(() => decodeCustodyAccount(solCust.address, new Uint8Array(64))).toThrow();
+    expect(() => decodeSplTokenVaultBalance(new Uint8Array(40), 6)).toThrow();
+
+    const badPoolBuf = new Uint8Array(64);
+    badPoolBuf.set([0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00], 0);
+    expect(() => decodeJlpPoolAccount(badPoolBuf)).toThrow(/discriminator/i);
+
+    const badCustBuf = new Uint8Array(128);
+    badCustBuf.set([0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00], 0);
+    expect(() => decodeCustodyAccount(solCust.address, badCustBuf)).toThrow(/discriminator/i);
+  });
+
+  it("22. fetchSolanaOnchainHealth verifies live RPC, fails over to backup RPC & fails closed on outage or bad program state", async () => {
+    const baseRpcMock = createFixtureFetch();
+
+    // (a) Primary RPC healthy
+    const healthy = await fetchSolanaOnchainHealth({}, baseRpcMock);
+    expect(healthy.dataSource).toBe("live");
+    expect(healthy.l1Status).toBe("HEALTHY");
+    expect(healthy.preTradeGate).toBe("SAFE");
+    expect(healthy.degraded).toBe(false);
+    expect(healthy.failClosed).toBe(false);
+    expect(healthy.rpc.fallbackUsed).toBe(false);
+    expect(healthy.jlpPool.aumUsd).toBe(580_849_897.38);
+    expect(healthy.jlpPool.custodies).toHaveLength(6);
+    expect(healthy.programs.every((p) => p.executable)).toBe(true);
+
+    // Summary-only mode shares healthy edge cache without re-fetching
+    const mustNotRefetch = (async () => {
+      throw new Error("should hit 20s healthy on-chain cache");
+    }) as unknown as typeof fetch;
+    const summaryOnly = await fetchSolanaOnchainHealth({ includeCustodies: false }, mustNotRefetch);
+    expect(summaryOnly.jlpPool.custodyCount).toBe(6);
+    expect(summaryOnly.jlpPool.custodies).toEqual([]);
+
+    // (b) Primary RPC fails (503) -> automatically fails over to backup RPC
+    clearOnchainCache();
+    const primaryDown = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes("solana-rpc.publicnode.com")) {
+        return new Response("gateway timeout", { status: 503 });
+      }
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+    const failoverRes = await fetchSolanaOnchainHealth({}, primaryDown);
+    expect(failoverRes.dataSource).toBe("live");
+    expect(failoverRes.l1Status).toBe("HEALTHY");
+    expect(failoverRes.preTradeGate).toBe("SAFE");
+    expect(failoverRes.rpc.fallbackUsed).toBe(true);
+    expect(failoverRes.rpc.activeEndpoint).toContain("api.mainnet-beta.solana.com");
+    expect(failoverRes.rpc.errors).toHaveLength(1);
+
+    // (c) On-chain program executable=false -> fail-closed UNHEALTHY_ONCHAIN_STATE + BLOCK
+    clearOnchainCache();
+    const nonExecRpc = (async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseRpcMock(input, init);
+      const body = (await res.json()) as { result?: { value?: Array<Record<string, unknown>> } };
+      if (Array.isArray(body?.result?.value) && body.result.value.length === 4) {
+        body.result.value[0] = { ...body.result.value[0], executable: false };
+      }
+      return Response.json(body);
+    }) as typeof fetch;
+    const unhealthy = await fetchSolanaOnchainHealth({}, nonExecRpc);
+    expect(unhealthy.dataSource).toBe("live");
+    expect(unhealthy.l1Status).toBe("UNHEALTHY_ONCHAIN_STATE");
+    expect(unhealthy.degraded).toBe(true);
+    expect(unhealthy.failClosed).toBe(true);
+    expect(unhealthy.preTradeGate).toBe("BLOCK");
+
+    // (d) All RPC endpoints unreachable -> fail-closed DEGRADED_RPC_FALLBACK + BLOCK + redacted RPC secret URL
+    clearOnchainCache();
+    const allRpcDown = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+    const secretRpc = "https://mainnet.helius-rpc.com/?api-key=SUPER_SECRET_KEY_123";
+    expect(redactRpcEndpoint(secretRpc)).toBe("https://mainnet.helius-rpc.com");
+    const degraded = await fetchSolanaOnchainHealth({ customRpcUrl: secretRpc }, allRpcDown);
+    expect(degraded.dataSource).toBe("fixture_fallback");
+    expect(degraded.l1Status).toBe("DEGRADED_RPC_FALLBACK");
+    expect(degraded.degraded).toBe(true);
+    expect(degraded.failClosed).toBe(true);
+    expect(degraded.preTradeGate).toBe("BLOCK");
+    expect(degraded.rpc.activeEndpoint).toBeNull();
+    expect(degraded.rpc.primaryEndpoint).toBe("https://mainnet.helius-rpc.com");
+    expect(JSON.stringify(degraded)).not.toContain("SUPER_SECRET_KEY_123");
+    expect(degraded.attestation.instruction.dataUtf8).toContain("DEGRADED_RPC_FALLBACK_BLOCK");
+
+    // (e) Spoofed SPL Vault owner or Drift State PDA owner -> fail-closed UNHEALTHY_ONCHAIN_STATE + BLOCK
+    clearOnchainCache();
+    const spoofedVaultRpc = (async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseRpcMock(input, init);
+      const body = (await res.json()) as { result?: { value?: Array<Record<string, unknown>> } };
+      if (Array.isArray(body?.result?.value) && body.result.value.length === 4) {
+        body.result.value[3] = { ...body.result.value[3], owner: "11111111111111111111111111111111" };
+      }
+      return Response.json(body);
+    }) as typeof fetch;
+    const spoofedDrift = await fetchSolanaOnchainHealth({}, spoofedVaultRpc);
+    expect(spoofedDrift.l1Status).toBe("UNHEALTHY_ONCHAIN_STATE");
+    expect(spoofedDrift.preTradeGate).toBe("BLOCK");
+    expect(spoofedDrift.failClosed).toBe(true);
+  });
+
+  it("23. evaluates side-aware 4-factor SAFE / CAUTION / BLOCK pre-trade verdicts across Perps & Cross-Market Divergence", () => {
+    const solSnap = FIXTURE_PERPS.find((p) => p.symbol === "SOL-PERP")!;
+    const btcSnap = FIXTURE_PERPS.find((p) => p.symbol === "BTC-PERP")!;
+    const ethSnap = FIXTURE_PERPS.find((p) => p.symbol === "ETH-PERP")!;
+    const wifSnap = FIXTURE_PERPS.find((p) => p.symbol === "WIF-PERP")!;
+    const trapSnap = FIXTURE_PERPS.find((p) => p.symbol === "TRAP-PERP")!;
+
+    const solNeutral = analyzePerpMarket(solSnap);
+    const solLong = analyzePerpMarket(solSnap, "LONG");
+    const solShort = analyzePerpMarket(solSnap, "SHORT");
+
+    for (const item of [solNeutral, solLong, solShort]) {
+      const fb = item.factorBreakdown;
+      expect(fb.fundingCrowding + fb.basisDislocation + fb.liquidityFragility + fb.turnoverOverhang).toBe(
+        item.preTradeRiskScore,
+      );
+      expect(item.directionalAdvisory).toContain("Read-only");
+    }
+
+    // SOL-PERP (+59.57% APR, +42.76 bps): Neutral=CAUTION, LONG=BLOCK, SHORT=SAFE
+    expect(solNeutral.verdict).toBe("CAUTION");
+    expect(solLong.verdict).toBe("BLOCK");
+    expect(solShort.verdict).toBe("SAFE");
+    expect(solLong.preTradeRiskScore).toBeGreaterThan(solNeutral.preTradeRiskScore);
+    expect(solNeutral.preTradeRiskScore).toBeGreaterThan(solShort.preTradeRiskScore);
+
+    // BTC-PERP (-36.79% APR, -19.23 bps): LONG=SAFE (constructive reverse carry), SHORT=CAUTION (adverse carry)
+    expect(analyzePerpMarket(btcSnap, "LONG").verdict).toBe("SAFE");
+    expect(analyzePerpMarket(btcSnap, "SHORT").verdict).toBe("CAUTION");
+
+    // ETH-PERP (+9.64% APR): SAFE across Neutral, LONG, SHORT
+    expect(analyzePerpMarket(ethSnap).verdict).toBe("SAFE");
+    expect(analyzePerpMarket(ethSnap, "LONG").verdict).toBe("SAFE");
+    expect(analyzePerpMarket(ethSnap, "SHORT").verdict).toBe("SAFE");
+
+    // WIF-PERP (+118% APR, 2.64x OI/Vol): LONG=BLOCK, SHORT=CAUTION (sticky overhang prevents SAFE)
+    expect(analyzePerpMarket(wifSnap, "LONG").verdict).toBe("BLOCK");
+    expect(analyzePerpMarket(wifSnap, "SHORT").verdict).toBe("CAUTION");
+
+    // TRAP-PERP ($95k thin OI): BLOCK on BOTH sides
+    expect(analyzePerpMarket(trapSnap, "LONG").verdict).toBe("BLOCK");
+    expect(analyzePerpMarket(trapSnap, "SHORT").verdict).toBe("BLOCK");
+
+    // Radar summary tracks SAFE/CAUTION/BLOCK counts for requested side
+    const radarLong = buildPerpsFundingRadar(FIXTURE_PERPS, "fixture_demo", { side: "LONG" });
+    expect(radarLong.summary.evaluatedSide).toBe("LONG");
+    expect(radarLong.summary.safeCount + radarLong.summary.cautionCount + radarLong.summary.blockCount).toBe(
+      radarLong.summary.matchedCount,
+    );
+
+    // Cross-Market Divergence amplifies SHORT risk on BTC when prediction odds stay resiliently bullish
+    const btcPred = FIXTURE_PREDICTIONS.find((m) => m.slug === "btc-reclaim-55k-q1")!;
+    const divShort = computeCrossMarketDivergence(btcSnap, btcPred, "fixture_demo", FIXTURE_NOW_MS, "SHORT");
+    expect(divShort.divergence.preTradeVerdict.evaluatedSide).toBe("SHORT");
+    expect(divShort.divergence.preTradeVerdict.verdict).toBe("BLOCK");
+    expect(divShort.divergence.preTradeVerdict.crossMarketRiskNote).toContain("[BLOCK]");
+    expect(divShort.divergence.preTradeVerdict.crossMarketRiskNote).not.toContain("[CAUTION]");
+    expect(divShort.divergence.preTradeVerdict.crossMarketRiskNote).toContain("Cross-market divergence amplifies SHORT risk");
+  });
+
+  it("24. computeRecommendedMaxLeverage enforces monotonic risk, thin-OI, volatility, L1-gate, and event-risk ceilings", () => {
+    const clean = computeRecommendedMaxLeverage({
+      preTradeRiskScore: 10,
+      openInterestUsd: 200_000_000,
+      volume24hUsd: 500_000_000,
+      change24hPct: 3,
+      onchainGate: "SAFE",
+      eventDivergenceLevel: "LOW",
+    });
+    const safeBorder = computeRecommendedMaxLeverage({
+      preTradeRiskScore: 34,
+      openInterestUsd: 200_000_000,
+      volume24hUsd: 500_000_000,
+      change24hPct: 3,
+    });
+    const cautionLow = computeRecommendedMaxLeverage({
+      preTradeRiskScore: 45,
+      openInterestUsd: 200_000_000,
+      volume24hUsd: 500_000_000,
+      change24hPct: 3,
+    });
+    const cautionHigh = computeRecommendedMaxLeverage({
+      preTradeRiskScore: 60,
+      openInterestUsd: 200_000_000,
+      volume24hUsd: 500_000_000,
+      change24hPct: 3,
+    });
+    const blocked = computeRecommendedMaxLeverage({
+      preTradeRiskScore: 70,
+      openInterestUsd: 200_000_000,
+      volume24hUsd: 500_000_000,
+      change24hPct: 3,
+    });
+    expect(clean).toBe(10);
+    expect(safeBorder).toBe(7);
+    expect(cautionLow).toBe(4);
+    expect(cautionHigh).toBe(2);
+    expect(blocked).toBe(1);
+
+    // Thin OI -> 1x regardless of low score
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 5,
+        openInterestUsd: 95_000,
+        volume24hUsd: 28_000,
+        change24hPct: 2,
+      }),
+    ).toBe(1);
+
+    // Volatility shocks (>=15% -> <=3x, >=25% -> <=2x)
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 10,
+        openInterestUsd: 100_000_000,
+        volume24hUsd: 200_000_000,
+        change24hPct: -18,
+      }),
+    ).toBe(3);
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 10,
+        openInterestUsd: 100_000_000,
+        volume24hUsd: 200_000_000,
+        change24hPct: 30,
+      }),
+    ).toBe(2);
+
+    // Solana L1 gate BLOCK -> 1x; CAUTION -> <=3x; HIGH event risk -> <=3x
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 10,
+        openInterestUsd: 100_000_000,
+        volume24hUsd: 200_000_000,
+        change24hPct: 2,
+        onchainGate: "BLOCK",
+      }),
+    ).toBe(1);
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 10,
+        openInterestUsd: 100_000_000,
+        volume24hUsd: 200_000_000,
+        change24hPct: 2,
+        onchainGate: "CAUTION",
+      }),
+    ).toBe(3);
+    expect(
+      computeRecommendedMaxLeverage({
+        preTradeRiskScore: 10,
+        openInterestUsd: 100_000_000,
+        volume24hUsd: 200_000_000,
+        change24hPct: 2,
+        eventDivergenceLevel: "HIGH",
+      }),
+    ).toBe(3);
+  });
+
+  it("25. buildPerpsPreTradeRiskGuard scores leverage caps, liquidation margin, carry drag, L1 gate & peer alternatives", async () => {
+    const ethSnap = FIXTURE_PERPS.find((p) => p.symbol === "ETH-PERP")!;
+    const solSnap = FIXTURE_PERPS.find((p) => p.symbol === "SOL-PERP")!;
+    const trapSnap = FIXTURE_PERPS.find((p) => p.symbol === "TRAP-PERP")!;
+    const healthyOnchain = await fetchSolanaOnchainHealth({ demo: true });
+
+    // (a) Clean ETH-PERP at 3x LONG -> SAFE, 10x cap, wide liquidation safety margin
+    const ethSafe = buildPerpsPreTradeRiskGuard({
+      target: ethSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: healthyOnchain,
+      dataSource: "fixture_demo",
+      side: "LONG",
+      leverage: 3,
+      notionalUsd: 5_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(ethSafe.guard.verdict).toBe("SAFE");
+    expect(ethSafe.guard.riskLevel).toBe("LOW");
+    expect(ethSafe.guard.recommendedMaxLeverage).toBe(10);
+    expect(ethSafe.liquidationMargin.leverageUtilizationStatus).toBe("WITHIN_SAFE_ENVELOPE");
+    expect(ethSafe.liquidationMargin.maintenanceMarginPct).toBe(5);
+    expect(ethSafe.liquidationMargin.effectiveLiquidationSafetyMarginPct).toBeGreaterThan(25);
+    expect(ethSafe.liquidationMargin.estimatedLiquidationPriceUsd).toBeLessThan(ethSnap.markPriceUsd);
+    expect(ethSafe.solanaL1Gate.preTradeGate).toBe("SAFE");
+    expect(ethSafe.alternatives.length).toBeGreaterThanOrEqual(3);
+    expect(ethSafe.alternatives[0].preTradeRiskScore).toBeLessThanOrEqual(ethSafe.alternatives[1].preTradeRiskScore);
+    expect(ethSafe.attestation.instruction.programId).toBe(MEMO_PROGRAM_ID);
+    expect(ethSafe.attestation.instruction.keys).toEqual([]);
+    expect(ethSafe.attestation.instruction.dataUtf8).toContain("pretrade-guard:ETH-PERP:LONG_SAFE_10X");
+
+    // (b) Extreme 25x leverage on ETH-PERP breaches 5% MMR -> escalates SAFE to BLOCK (0% net margin)
+    const ethOverlev = buildPerpsPreTradeRiskGuard({
+      target: ethSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: healthyOnchain,
+      dataSource: "fixture_demo",
+      side: "LONG",
+      leverage: 25,
+      notionalUsd: 5_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(ethOverlev.guard.baseVerdict).toBe("SAFE");
+    expect(ethOverlev.guard.verdict).toBe("BLOCK");
+    expect(ethOverlev.guard.verdictEscalated).toBe(true);
+    expect(ethOverlev.guard.flags).toContain("LEVERAGE_LIQUIDATION_BREACH");
+    expect(ethOverlev.liquidationMargin.leverageUtilizationStatus).toBe("BREACH_DANGEROUS");
+    expect(ethOverlev.liquidationMargin.effectiveLiquidationSafetyMarginPct).toBe(0);
+
+    // (c) SOL-PERP LONG (adverse +59.57% APR) is BLOCK + PAYING carry vs SHORT (constructive) SAFE + RECEIVING carry
+    const solLong = buildPerpsPreTradeRiskGuard({
+      target: solSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: healthyOnchain,
+      dataSource: "fixture_demo",
+      side: "LONG",
+      leverage: 3,
+      notionalUsd: 10_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(solLong.guard.verdict).toBe("BLOCK");
+    expect(solLong.guard.recommendedMaxLeverage).toBe(1);
+    expect(solLong.carryImpact.carryDirection).toBe("PAYING");
+    expect(solLong.carryImpact.estimated7dFundingUsd).toBeGreaterThan(0);
+
+    const solShort = buildPerpsPreTradeRiskGuard({
+      target: solSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: healthyOnchain,
+      dataSource: "fixture_demo",
+      side: "SHORT",
+      leverage: 3,
+      notionalUsd: 10_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(solShort.guard.verdict).toBe("SAFE");
+    expect(solShort.guard.recommendedMaxLeverage).toBeGreaterThanOrEqual(3);
+    expect(solShort.carryImpact.carryDirection).toBe("RECEIVING");
+    expect(solShort.liquidationMargin.estimatedLiquidationPriceUsd).toBeGreaterThan(solSnap.markPriceUsd);
+
+    // (d) TRAP-PERP thin OI ($95k) -> 10% MMR, BLOCK, THIN_OPEN_INTEREST, OVERSIZED_VS_OPEN_INTEREST at $20k notional
+    const trapGuard = buildPerpsPreTradeRiskGuard({
+      target: trapSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: healthyOnchain,
+      dataSource: "fixture_demo",
+      side: "SHORT",
+      leverage: 2,
+      notionalUsd: 20_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(trapGuard.guard.verdict).toBe("BLOCK");
+    expect(trapGuard.guard.recommendedMaxLeverage).toBe(1);
+    expect(trapGuard.liquidationMargin.maintenanceMarginPct).toBe(10);
+    expect(trapGuard.guard.flags).toContain("THIN_OPEN_INTEREST");
+    expect(trapGuard.guard.flags).toContain("OVERSIZED_VS_OPEN_INTEREST");
+
+    // (e) Degraded Solana L1 on-chain gate BLOCK escalates clean ETH-PERP 1x to BLOCK + 1x cap
+    const blockedOnchain = { ...healthyOnchain, l1Status: "DEGRADED_RPC_FALLBACK" as const, preTradeGate: "BLOCK" as const };
+    const l1Blocked = buildPerpsPreTradeRiskGuard({
+      target: ethSnap,
+      peers: FIXTURE_PERPS,
+      predictions: FIXTURE_PREDICTIONS,
+      onchainHealth: blockedOnchain,
+      dataSource: "fixture_fallback",
+      side: "LONG",
+      leverage: 1,
+      notionalUsd: 1_000,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(l1Blocked.guard.verdict).toBe("BLOCK");
+    expect(l1Blocked.guard.recommendedMaxLeverage).toBe(1);
+    expect(l1Blocked.guard.flags).toContain("SOLANA_L1_GATE_BLOCK");
+    expect(l1Blocked.guard.effectiveRiskScore).toBeGreaterThanOrEqual(80);
   });
 });

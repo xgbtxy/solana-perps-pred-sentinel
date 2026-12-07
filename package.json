@@ -1,9 +1,9 @@
 {
   "name": "solana-perps-pred-sentinel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Autonomous Solana perpetuals funding/basis arbitrage radar & prediction market orderbook depth/divergence sentinel MCP + x402 v2 Solana-USDC server",
+  "description": "Autonomous Solana Mainnet-Beta L1 JLP/Drift Anchor verifier, pre-trade SAFE/CAUTION/BLOCK perps risk radar & prediction market depth/divergence sentinel MCP + x402 v2 Solana-USDC server",
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

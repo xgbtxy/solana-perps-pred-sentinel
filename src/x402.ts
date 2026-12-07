@@ -62,6 +62,18 @@ export function buildRequirements(
   };
 }
 
+const FACILITATOR_TIMEOUT_MS = 8000;
+
+/** UTF-8 safe Base64 encoder that never throws on non-Latin-1 characters. */
+export function utf8ToBase64(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
 export function paymentRequiredResponse(req: PaymentRequirements, error = "payment required"): Response {
   const body = {
     x402Version: 2,
@@ -74,7 +86,7 @@ export function paymentRequiredResponse(req: PaymentRequirements, error = "payme
     status: 402,
     headers: {
       "content-type": "application/json",
-      "PAYMENT-REQUIRED": btoa(serialized),
+      "PAYMENT-REQUIRED": utf8ToBase64(serialized),
     },
   });
 }
@@ -95,9 +107,28 @@ export function readPaymentHeader(headers: Headers): unknown | null {
   }
 }
 
-export type VerifyResult =
-  | { ok: true; settle: () => Promise<Record<string, unknown> | null> }
+export type SettleResult =
+  | { ok: true; receipt: Record<string, unknown> }
   | { ok: false; error: string };
+
+export type VerifyResult =
+  | { ok: true; settle: () => Promise<SettleResult> }
+  | { ok: false; error: string };
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  fetcher: typeof fetch,
+  timeoutMs = FACILITATOR_TIMEOUT_MS,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetcher(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function verifyPayment(
   env: X402Env,
@@ -118,11 +149,11 @@ export async function verifyPayment(
   });
 
   try {
-    const r = await fetcher(`${base}/verify`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-    });
+    const r = await fetchWithTimeout(
+      `${base}/verify`,
+      { method: "POST", headers: { "content-type": "application/json" }, body },
+      fetcher,
+    );
     const j = (await r.json()) as { isValid?: boolean; invalidReason?: string };
     if (!r.ok || !j.isValid) return { ok: false, error: j.invalidReason || "payment invalid" };
   } catch {
@@ -131,17 +162,24 @@ export async function verifyPayment(
 
   return {
     ok: true,
-    settle: async () => {
+    settle: async (): Promise<SettleResult> => {
       try {
-        const r = await fetcher(`${base}/settle`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-        });
-        if (!r.ok) return null;
-        return (await r.json()) as Record<string, unknown>;
+        const r = await fetchWithTimeout(
+          `${base}/settle`,
+          { method: "POST", headers: { "content-type": "application/json" }, body },
+          fetcher,
+        );
+        if (!r.ok) return { ok: false, error: `settlement failed (HTTP ${r.status})` };
+        const j = (await r.json()) as Record<string, unknown>;
+        if (j.success === false) {
+          return {
+            ok: false,
+            error: typeof j.errorReason === "string" ? j.errorReason : "settlement rejected",
+          };
+        }
+        return { ok: true, receipt: j };
       } catch {
-        return null;
+        return { ok: false, error: "settlement unreachable" };
       }
     },
   };

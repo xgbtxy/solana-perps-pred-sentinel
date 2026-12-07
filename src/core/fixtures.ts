@@ -2,7 +2,23 @@
 // Covers healthy blue-chip Solana perps, crowded carry setups, squeeze traps, deep CLOB books,
 // paper-vs-real liquidity traps, and past-end-date / >=0.95 resolution lag traps.
 
-import type { PerpMarketSnapshot, PredictionMarketSnapshot } from "./types.js";
+import {
+  bytesToBase64,
+  encodeCustodyAccountBase64,
+  encodeJlpPoolAccountBase64,
+  encodeSplTokenVaultBase64,
+  FIXTURE_ONCHAIN_SNAPSHOT,
+} from "./onchain.js";
+import {
+  DRIFT_STATE_PDA,
+  DRIFT_V2_PROGRAM_ID,
+  JUPITER_JLP_POOL_ADDRESS,
+  JUPITER_PERPS_PROGRAM_ID,
+  type PerpMarketSnapshot,
+  type PredictionMarketSnapshot,
+} from "./types.js";
+
+export { FIXTURE_ONCHAIN_SNAPSHOT };
 
 export const FIXTURE_TIMESTAMP_ISO = "2026-12-07T00:00:00.000Z";
 export const FIXTURE_NOW_MS = Date.parse(FIXTURE_TIMESTAMP_ISO);
@@ -227,8 +243,128 @@ export const FIXTURE_PREDICTIONS: PredictionMarketSnapshot[] = [
 
 /** Mock upstream fetch handler for deterministic full-pipeline HTTP tests. */
 export function createFixtureFetch(): typeof fetch {
-  return (async (input: string | URL | Request) => {
+  const poolBase64 = encodeJlpPoolAccountBase64({
+    name: FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.name,
+    custodyAddresses: FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies.map((c) => c.address),
+    aumUsdRaw: BigInt(FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.aumUsdRaw),
+    totalBytes: FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.dataBytes,
+  });
+
+  const custodyMap = new Map(
+    FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies.map((c) => [
+      c.address,
+      {
+        data: [
+          encodeCustodyAccountBase64({
+            poolAddress: JUPITER_JLP_POOL_ADDRESS,
+            mint: c.mint,
+            tokenAccount: c.tokenAccount,
+            decimals: c.decimals,
+            isStable: c.isStable,
+            totalBytes: c.accountBytes,
+          }),
+          "base64",
+        ],
+        executable: false,
+        lamports: c.lamports,
+        owner: JUPITER_PERPS_PROGRAM_ID,
+      },
+    ]),
+  );
+
+  const vaultMap = new Map(
+    FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies.map((c) => [
+      c.tokenAccount,
+      {
+        data: [
+          encodeSplTokenVaultBase64({
+            mint: c.mint,
+            owner: JUPITER_JLP_POOL_ADDRESS,
+            rawAmount: BigInt(c.vaultRawAmount ?? "0"),
+          }),
+          "base64",
+        ],
+        executable: false,
+        lamports: 2_039_280,
+        owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      },
+    ]),
+  );
+
+  const driftStateBase64 = bytesToBase64(new Uint8Array(992));
+  const progStubBase64 = bytesToBase64(new Uint8Array(36));
+
+  return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.includes("solana-rpc.publicnode.com") || url.includes("api.mainnet-beta.solana.com")) {
+      const rawBody =
+        typeof init?.body === "string"
+          ? init.body
+          : input instanceof Request
+            ? await input.clone().text()
+            : "{}";
+      const rpcReq = JSON.parse(rawBody || "{}") as {
+        id?: unknown;
+        method?: string;
+        params?: unknown[];
+      };
+
+      if (rpcReq.method === "getSlot") {
+        return Response.json({ jsonrpc: "2.0", id: rpcReq.id ?? 1, result: FIXTURE_ONCHAIN_SNAPSHOT.slot });
+      }
+      if (rpcReq.method === "getEpochInfo") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpcReq.id ?? 1,
+          result: {
+            epoch: FIXTURE_ONCHAIN_SNAPSHOT.epoch,
+            slotIndex: FIXTURE_ONCHAIN_SNAPSHOT.slotIndex,
+            slotsInEpoch: FIXTURE_ONCHAIN_SNAPSHOT.slotsInEpoch,
+          },
+        });
+      }
+      if (rpcReq.method === "getMultipleAccounts") {
+        const pubkeys = Array.isArray(rpcReq.params?.[0]) ? (rpcReq.params![0] as string[]) : [];
+        const value = pubkeys.map((pk) => {
+          if (pk === JUPITER_PERPS_PROGRAM_ID) {
+            return {
+              data: [progStubBase64, "base64"],
+              executable: true,
+              lamports: 1_141_552,
+              owner: "BPFLoaderUpgradeab1e11111111111111111111111",
+            };
+          }
+          if (pk === JUPITER_JLP_POOL_ADDRESS) {
+            return {
+              data: [poolBase64, "base64"],
+              executable: false,
+              lamports: 16_965_120,
+              owner: JUPITER_PERPS_PROGRAM_ID,
+            };
+          }
+          if (pk === DRIFT_V2_PROGRAM_ID) {
+            return {
+              data: [progStubBase64, "base64"],
+              executable: true,
+              lamports: 49_155_476,
+              owner: "BPFLoaderUpgradeab1e11111111111111111111111",
+            };
+          }
+          if (pk === DRIFT_STATE_PDA) {
+            return {
+              data: [driftStateBase64, "base64"],
+              executable: false,
+              lamports: 7_806_720,
+              owner: DRIFT_V2_PROGRAM_ID,
+            };
+          }
+          return custodyMap.get(pk) ?? vaultMap.get(pk) ?? null;
+        });
+        return Response.json({ jsonrpc: "2.0", id: rpcReq.id ?? 1, result: { value } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: rpcReq.id ?? 1, error: { code: -32601, message: "Method not found" } });
+    }
 
     if (url.includes("data.api.drift.trade/contracts")) {
       return Response.json({

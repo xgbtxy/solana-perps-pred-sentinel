@@ -15,16 +15,25 @@ import {
   type CrowdingSide,
   type DataSourceMode,
   type DivergenceSignal,
+  type EventDivergenceLevel,
+  type LeverageUtilizationStatus,
   type MarketCompareMatrixReport,
   type OrderbookLevel,
   type PerpAnalyticsItem,
   type PerpMarketSnapshot,
+  type PerpTradeSide,
   type PerpsFundingRadarReport,
+  type PerpsPreTradeRiskGuardReport,
+  type PreTradeAlternativeMarket,
+  type PreTradeEventRiskContext,
+  type PreTradeFactorBreakdown,
+  type PreTradeVerdict,
   type PredictionDepthReport,
   type PredictionMarketSnapshot,
   type ResolutionLagInfo,
   type RiskLevel,
   type SlippageTierResult,
+  type SolanaOnchainPerpsHealthReport,
 } from "./types.js";
 
 const SLIPPAGE_TIERS: Array<100 | 1000 | 5000> = [100, 1000, 5000];
@@ -43,7 +52,197 @@ export function scoreToRiskLevel(score: number): RiskLevel {
   return "LOW";
 }
 
-export function analyzePerpMarket(snap: PerpMarketSnapshot): PerpAnalyticsItem {
+export const PRE_TRADE_VERDICT_THRESHOLDS = Object.freeze({
+  SAFE_MAX: 34,
+  CAUTION_MAX: 64,
+});
+
+export function scoreToPreTradeVerdict(score: number): PreTradeVerdict {
+  if (score <= PRE_TRADE_VERDICT_THRESHOLDS.SAFE_MAX) return "SAFE";
+  if (score <= PRE_TRADE_VERDICT_THRESHOLDS.CAUTION_MAX) return "CAUTION";
+  return "BLOCK";
+}
+
+function buildDirectionalAdvisory(params: {
+  symbol: string;
+  side: PerpTradeSide | null;
+  verdict: PreTradeVerdict;
+  annualizedFundingAprPct: number;
+  markOracleBasisBps: number;
+  crowdingSide: CrowdingSide;
+  liquidityFragility: number;
+}): string {
+  const {
+    symbol,
+    side,
+    verdict,
+    annualizedFundingAprPct,
+    markOracleBasisBps,
+    crowdingSide,
+    liquidityFragility,
+  } = params;
+  const aprFmt = `${annualizedFundingAprPct >= 0 ? "+" : ""}${annualizedFundingAprPct}%`;
+  const basisFmt = `${markOracleBasisBps >= 0 ? "+" : ""}${markOracleBasisBps} bps`;
+
+  if (!side) {
+    return `Read-only pre-trade risk status ${verdict} on ${symbol} (${crowdingSide}, ${aprFmt} APR, ${basisFmt} basis). Pass side LONG or SHORT for directional funding carry and squeeze asymmetry diagnostics.`;
+  }
+
+  if (liquidityFragility >= 15) {
+    return `Read-only risk alert [${verdict}] for ${side} ${symbol}: thin open interest or 24h turnover creates severe slippage and liquidation gap risk regardless of funding direction (${aprFmt} APR, ${basisFmt} basis).`;
+  }
+
+  if (side === "LONG") {
+    if (annualizedFundingAprPct >= 20) {
+      return `Read-only risk alert [${verdict}] for LONG ${symbol}: longs face adverse funding drag (${aprFmt} APR) and ${basisFmt} Mark-Oracle basis under ${crowdingSide} conditions; elevated long-squeeze vulnerability.`;
+    }
+    if (annualizedFundingAprPct <= -15) {
+      return `Read-only risk alert [${verdict}] for LONG ${symbol}: shorts currently pay ${Math.abs(annualizedFundingAprPct)}% APR (${basisFmt} basis), reducing carry drag while remaining exposed to spot downside volatility.`;
+    }
+    return `Read-only risk alert [${verdict}] for LONG ${symbol}: balanced funding posture (${aprFmt} APR, ${basisFmt} basis) with no acute long-crowding distortion.`;
+  }
+
+  // side === "SHORT"
+  if (annualizedFundingAprPct <= -20) {
+    return `Read-only risk alert [${verdict}] for SHORT ${symbol}: shorts face adverse negative funding drag (${aprFmt} APR) and ${basisFmt} basis discount under ${crowdingSide} conditions; elevated short-squeeze vulnerability.`;
+  }
+  if (annualizedFundingAprPct >= 15) {
+    return `Read-only risk alert [${verdict}] for SHORT ${symbol}: longs currently pay ${aprFmt} APR (${basisFmt} basis), providing positive funding buffer while remaining exposed to upward momentum spikes.`;
+  }
+  return `Read-only risk alert [${verdict}] for SHORT ${symbol}: balanced funding posture (${aprFmt} APR, ${basisFmt} basis) with no acute short-crowding distortion.`;
+}
+
+export function evaluatePreTradePerpRisk(params: {
+  symbol: string;
+  annualizedFundingAprPct: number;
+  absCarryAprPct: number;
+  markOracleBasisBps: number;
+  solanaCrossVenueSpreadBps: number;
+  openInterestUsd: number;
+  volume24hUsd: number;
+  oiToVolumeRatio: number;
+  change24hPct: number;
+  crowdingSide: CrowdingSide;
+  side?: PerpTradeSide | null;
+}): {
+  evaluatedSide: PerpTradeSide | null;
+  preTradeRiskScore: number;
+  verdict: PreTradeVerdict;
+  factorBreakdown: PreTradeFactorBreakdown;
+  directionalAdvisory: string;
+} {
+  const evaluatedSide: PerpTradeSide | null = params.side ?? null;
+  const {
+    annualizedFundingAprPct,
+    absCarryAprPct,
+    markOracleBasisBps,
+    solanaCrossVenueSpreadBps,
+    openInterestUsd,
+    volume24hUsd,
+    oiToVolumeRatio,
+    change24hPct,
+    crowdingSide,
+  } = params;
+
+  // 1. Funding Crowding (0..45)
+  let fundingCrowding = 0;
+  if (absCarryAprPct >= 100) fundingCrowding = 45;
+  else if (absCarryAprPct >= 55) fundingCrowding = 34;
+  else if (absCarryAprPct >= 25) fundingCrowding = 22;
+  else if (absCarryAprPct >= 12) fundingCrowding = 12;
+  else fundingCrowding = Math.round((absCarryAprPct / 12) * 8);
+
+  if (evaluatedSide) {
+    const adverseCarry =
+      (evaluatedSide === "LONG" && annualizedFundingAprPct > 5) ||
+      (evaluatedSide === "SHORT" && annualizedFundingAprPct < -5);
+    const constructiveCarry =
+      (evaluatedSide === "SHORT" && annualizedFundingAprPct >= 15) ||
+      (evaluatedSide === "LONG" && annualizedFundingAprPct <= -15);
+
+    if (adverseCarry) {
+      const penalty = absCarryAprPct >= 50 ? 10 : absCarryAprPct >= 20 ? 7 : 3;
+      fundingCrowding = Math.min(45, fundingCrowding + penalty);
+    } else if (constructiveCarry) {
+      fundingCrowding = Math.max(4, fundingCrowding - 14);
+    }
+  }
+
+  // 2. Basis Dislocation (0..30)
+  const absBasisBps = Math.abs(markOracleBasisBps);
+  let basisDislocation = 0;
+  if (absBasisBps >= 200) basisDislocation = 30;
+  else if (absBasisBps >= 100) basisDislocation = 24;
+  else if (absBasisBps >= 35) basisDislocation = 16;
+  else if (absBasisBps >= 15) basisDislocation = 8;
+  else basisDislocation = Math.round((absBasisBps / 15) * 5);
+
+  if (Math.abs(solanaCrossVenueSpreadBps) >= 30) {
+    basisDislocation = Math.min(30, basisDislocation + 4);
+  }
+
+  if (evaluatedSide) {
+    const adverseBasis =
+      (evaluatedSide === "LONG" && markOracleBasisBps >= 20) ||
+      (evaluatedSide === "SHORT" && markOracleBasisBps <= -18);
+    const favorableBasis =
+      (evaluatedSide === "SHORT" && markOracleBasisBps >= 20) ||
+      (evaluatedSide === "LONG" && markOracleBasisBps <= -18);
+
+    if (adverseBasis) {
+      basisDislocation = Math.min(30, basisDislocation + 5);
+    } else if (favorableBasis) {
+      basisDislocation = Math.max(2, basisDislocation - 6);
+    }
+  }
+
+  // 3. Liquidity / OI Fragility (0..15)
+  let liquidityFragility = 0;
+  if (openInterestUsd < 250_000 || volume24hUsd < 100_000) liquidityFragility = 15;
+  else if (openInterestUsd < 2_000_000 || volume24hUsd < 500_000) liquidityFragility = 9;
+  else if (openInterestUsd < 15_000_000) liquidityFragility = 4;
+
+  // 4. Turnover Overhang (0..10)
+  let turnoverOverhang = 0;
+  if (oiToVolumeRatio >= 3.0) turnoverOverhang = 10;
+  else if (oiToVolumeRatio >= 1.8) turnoverOverhang = 7;
+  else if (oiToVolumeRatio >= 1.0) turnoverOverhang = 4;
+  else if (oiToVolumeRatio >= 0.6) turnoverOverhang = 2;
+
+  if (Math.abs(change24hPct) >= 25) {
+    turnoverOverhang = Math.min(10, turnoverOverhang + 3);
+  }
+
+  const preTradeRiskScore = Math.max(
+    0,
+    Math.min(100, fundingCrowding + basisDislocation + liquidityFragility + turnoverOverhang),
+  );
+  const verdict = scoreToPreTradeVerdict(preTradeRiskScore);
+  const directionalAdvisory = buildDirectionalAdvisory({
+    symbol: params.symbol,
+    side: evaluatedSide,
+    verdict,
+    annualizedFundingAprPct,
+    markOracleBasisBps,
+    crowdingSide,
+    liquidityFragility,
+  });
+
+  return {
+    evaluatedSide,
+    preTradeRiskScore,
+    verdict,
+    factorBreakdown: {
+      fundingCrowding,
+      basisDislocation,
+      liquidityFragility,
+      turnoverOverhang,
+    },
+    directionalAdvisory,
+  };
+}
+
+export function analyzePerpMarket(snap: PerpMarketSnapshot, side?: PerpTradeSide | null): PerpAnalyticsItem {
   const fundingRateHourlyPct = round4(snap.fundingRateHourly * 100);
   const annualizedFundingAprPct = round2(snap.fundingRateHourly * 24 * 365 * 100);
   const absCarryAprPct = round2(Math.abs(annualizedFundingAprPct));
@@ -105,6 +304,19 @@ export function analyzePerpMarket(snap: PerpMarketSnapshot): PerpAnalyticsItem {
   const volRisk = Math.abs(snap.change24hPct) >= 30 ? 12 : Math.abs(snap.change24hPct) >= 20 ? 6 : 0;
 
   const squeezeRiskScore = Math.max(0, Math.min(100, fundingRisk + basisRisk + overhangRisk + thinRisk + volRisk));
+  const preTrade = evaluatePreTradePerpRisk({
+    symbol: snap.symbol,
+    annualizedFundingAprPct,
+    absCarryAprPct,
+    markOracleBasisBps,
+    solanaCrossVenueSpreadBps,
+    openInterestUsd: snap.openInterestUsd,
+    volume24hUsd: snap.volume24hUsd,
+    oiToVolumeRatio,
+    change24hPct: snap.change24hPct,
+    crowdingSide,
+    side,
+  });
 
   return {
     symbol: snap.symbol,
@@ -129,6 +341,11 @@ export function analyzePerpMarket(snap: PerpMarketSnapshot): PerpAnalyticsItem {
     squeezeRiskScore,
     riskLevel: scoreToRiskLevel(squeezeRiskScore),
     riskFlags,
+    evaluatedSide: preTrade.evaluatedSide,
+    preTradeRiskScore: preTrade.preTradeRiskScore,
+    verdict: preTrade.verdict,
+    factorBreakdown: preTrade.factorBreakdown,
+    directionalAdvisory: preTrade.directionalAdvisory,
   };
 }
 
@@ -139,13 +356,15 @@ export function buildPerpsFundingRadar(
     symbolFilter?: string;
     minAbsFundingApr?: number;
     limit?: number;
+    side?: PerpTradeSide | null;
     nowMs?: number;
   } = {},
 ): PerpsFundingRadarReport {
   const effectiveNow = opts.nowMs ?? (dataSource === "fixture_demo" ? FIXTURE_NOW_MS : Date.now());
   const generatedAt = new Date(effectiveNow).toISOString();
+  const evaluatedSide: PerpTradeSide | null = opts.side ?? null;
 
-  const analyzedAll = markets.map(analyzePerpMarket);
+  const analyzedAll = markets.map((m) => analyzePerpMarket(m, evaluatedSide));
   const filterUpper = (opts.symbolFilter ?? "").trim().toUpperCase();
   const minApr = opts.minAbsFundingApr ?? 0;
   const limit = Math.max(1, Math.min(50, opts.limit ?? 20));
@@ -171,17 +390,25 @@ export function buildPerpsFundingRadar(
       markOracleBasisBps: m.markOracleBasisBps,
       squeezeRiskScore: m.squeezeRiskScore,
       riskLevel: m.riskLevel,
+      verdict: m.verdict,
     }));
 
   const topAbsCarryAprPct = filtered.reduce((mx, m) => Math.max(mx, m.absCarryAprPct), 0);
   const maxAbsBasisBps = filtered.reduce((mx, m) => Math.max(mx, Math.abs(m.markOracleBasisBps)), 0);
+  const safeCount = filtered.filter((m) => m.verdict === "SAFE").length;
+  const cautionCount = filtered.filter((m) => m.verdict === "CAUTION").length;
+  const blockCount = filtered.filter((m) => m.verdict === "BLOCK").length;
 
   const attestation = buildMemoAttestation(
     "perps-radar",
     filtered[0]?.symbol ?? "NONE",
-    filtered[0]?.carryRegime ?? "EMPTY",
+    filtered[0] ? `${filtered[0].verdict}_${filtered[0].carryRegime}` : "EMPTY",
     {
       matchedCount: filtered.length,
+      evaluatedSide,
+      safeCount,
+      cautionCount,
+      blockCount,
       topSymbol: filtered[0]?.symbol ?? null,
       topAbsCarryAprPct,
       maxAbsBasisBps,
@@ -190,6 +417,7 @@ export function buildPerpsFundingRadar(
         apr: i.annualizedFundingAprPct,
         basis: i.markOracleBasisBps,
         risk: i.squeezeRiskScore,
+        verdict: i.verdict,
       })),
     },
   );
@@ -206,6 +434,10 @@ export function buildPerpsFundingRadar(
       highSqueezeRiskCount: filtered.filter((m) => m.squeezeRiskScore >= 50).length,
       topAbsCarryAprPct,
       maxAbsBasisBps,
+      evaluatedSide,
+      safeCount,
+      cautionCount,
+      blockCount,
     },
     items: filtered,
     topCarryOpportunities,
@@ -518,11 +750,13 @@ export function computeCrossMarketDivergence(
   predSnap: PredictionMarketSnapshot,
   dataSource: DataSourceMode,
   nowMs?: number,
+  side?: PerpTradeSide | null,
 ): CrossMarketDivergenceReport {
   const effectiveNow = nowMs ?? (dataSource === "fixture_demo" ? FIXTURE_NOW_MS : Date.now());
   const generatedAt = new Date(effectiveNow).toISOString();
+  const evaluatedSide: PerpTradeSide | null = side ?? null;
 
-  const perp = analyzePerpMarket(perpSnap);
+  const perp = analyzePerpMarket(perpSnap, evaluatedSide);
   const pred = auditPredictionDepth(predSnap, dataSource, effectiveNow);
 
   const asset = (
@@ -621,8 +855,32 @@ export function computeCrossMarketDivergence(
     },
   };
 
+  // Combine perp pre-trade factor score with cross-market divergence headwind when directional side conflicts with event odds
+  let combinedScore = perp.preTradeRiskScore;
+  let crossMarketSuffix = "";
+  if (evaluatedSide === "LONG" && signal === "PERPS_EUPHORIC_VS_PREDICTION_SKEPTICAL") {
+    combinedScore = Math.min(100, combinedScore + 12);
+    crossMarketSuffix = ` Cross-market divergence amplifies LONG risk: prediction market implies only ${(assetBullishImpliedProb * 100).toFixed(1)}% upside conviction.`;
+  } else if (evaluatedSide === "SHORT" && signal === "PERPS_PANIC_SHORT_VS_PREDICTION_RESILIENT") {
+    combinedScore = Math.min(100, combinedScore + 25);
+    crossMarketSuffix = ` Cross-market divergence amplifies SHORT risk: prediction market retains ${(assetBullishImpliedProb * 100).toFixed(1)}% bullish conviction against crowded perp shorts.`;
+  }
+  const combinedVerdict = scoreToPreTradeVerdict(combinedScore);
+  const alignedBaseAdvisory = buildDirectionalAdvisory({
+    symbol: perp.symbol,
+    side: evaluatedSide,
+    verdict: combinedVerdict,
+    annualizedFundingAprPct: perp.annualizedFundingAprPct,
+    markOracleBasisBps: perp.markOracleBasisBps,
+    crowdingSide: perp.crowdingSide,
+    liquidityFragility: perp.factorBreakdown.liquidityFragility,
+  });
+  const crossMarketRiskNote = `${alignedBaseAdvisory}${crossMarketSuffix}`;
+
   const attestation = buildMemoAttestation("cross-div", `${asset}-${pred.market.slug}`, signal, {
     asset,
+    evaluatedSide,
+    preTradeVerdict: combinedVerdict,
     perpSymbol: perp.symbol,
     perpAprPct: perp.annualizedFundingAprPct,
     perpBasisBps: perp.markOracleBasisBps,
@@ -664,6 +922,13 @@ export function computeCrossMarketDivergence(
       perps_vs_prediction_signal: signal,
       confidence,
       observationScenario: scenarioBySignal[signal],
+      preTradeVerdict: {
+        evaluatedSide,
+        verdict: combinedVerdict,
+        preTradeRiskScore: combinedScore,
+        factorBreakdown: perp.factorBreakdown,
+        crossMarketRiskNote,
+      },
     },
     decisionDigest: attestation.decisionDigest,
     attestation,
@@ -794,6 +1059,360 @@ export function buildMarketCompareMatrix(
           : `Risk score ${worst.riskScore}/100 (${worst.riskLevel}).`,
     },
     comparisonDigest: attestation.decisionDigest,
+    attestation,
+    disclaimer: READ_ONLY_DISCLAIMER,
+  };
+}
+
+/**
+ * Deterministic read-only leverage ceiling (1x..10x) derived from 4-factor pre-trade risk score,
+ * market depth, 24h volatility, Solana L1 on-chain gate, and prediction-market event divergence.
+ */
+export function computeRecommendedMaxLeverage(params: {
+  preTradeRiskScore: number;
+  openInterestUsd: number;
+  volume24hUsd: number;
+  change24hPct: number;
+  onchainGate?: PreTradeVerdict | null;
+  eventDivergenceLevel?: EventDivergenceLevel;
+}): number {
+  let cap = 1;
+  if (params.preTradeRiskScore <= 20) cap = 10;
+  else if (params.preTradeRiskScore <= PRE_TRADE_VERDICT_THRESHOLDS.SAFE_MAX) cap = 7;
+  else if (params.preTradeRiskScore <= 49) cap = 4;
+  else if (params.preTradeRiskScore <= PRE_TRADE_VERDICT_THRESHOLDS.CAUTION_MAX) cap = 2;
+  else cap = 1;
+
+  if (params.openInterestUsd < 250_000 || params.volume24hUsd < 100_000) {
+    cap = 1;
+  }
+  const absChg = Math.abs(params.change24hPct);
+  if (absChg >= 25) cap = Math.min(cap, 2);
+  else if (absChg >= 15) cap = Math.min(cap, 3);
+
+  if (params.onchainGate === "BLOCK") cap = 1;
+  else if (params.onchainGate === "CAUTION") cap = Math.min(cap, 3);
+
+  if (params.eventDivergenceLevel === "HIGH") cap = Math.min(cap, 3);
+
+  return Math.max(1, Math.min(10, Math.round(cap)));
+}
+
+function buildEventRiskContext(
+  market: PerpAnalyticsItem,
+  predictions: PredictionMarketSnapshot[],
+): PreTradeEventRiskContext {
+  const base = market.baseAsset.toUpperCase();
+  const assetRegex =
+    base === "BTC"
+      ? /bitcoin|btc|fed|rate|recession/i
+      : base === "SOL"
+        ? /solana|\bsol\b|crypto|fed|rate|bitcoin/i
+        : base === "ETH"
+          ? /ethereum|\beth\b|crypto|fed|rate|bitcoin/i
+          : new RegExp(`${base.replace(/[^A-Z0-9]/g, "")}|crypto|fed|rate|bitcoin`, "i");
+
+  const relevant = predictions.filter((pm) => {
+    if (pm.relatedAsset === base) return true;
+    const hay = `${pm.question} ${pm.category} ${pm.slug}`;
+    return assetRegex.test(hay);
+  });
+  const selected = (relevant.length > 0 ? relevant : predictions).slice(0, 4);
+
+  const highImpactEvents = selected.filter((pm) => {
+    const pPct = pm.yesPrice * 100;
+    return pPct >= 35 && pPct <= 98;
+  });
+
+  let divergenceLevel: EventDivergenceLevel = "LOW";
+  let hedgeNote =
+    "No acute cross-market event-risk divergence detected between Solana perp funding posture and matched prediction markets.";
+
+  if (highImpactEvents.length > 0) {
+    const absApr = Math.abs(market.annualizedFundingAprPct);
+    const hasMacroShock = highImpactEvents.some((e) =>
+      /dip|crash|increase|hike|recession|tariff|drop|below|default/i.test(e.question),
+    );
+    if (market.verdict === "BLOCK" || (absApr >= 25 && hasMacroShock)) {
+      divergenceLevel = "HIGH";
+      hedgeNote = `HIGH EVENT-RISK DIVERGENCE: ${market.symbol} carries ${market.annualizedFundingAprPct >= 0 ? "+" : ""}${market.annualizedFundingAprPct}% funding APR (${market.verdict}) while ${highImpactEvents.length} active prediction market(s) price material event uncertainty. Read-only risk note: consider conservative leverage bounds or cross-market monitoring.`;
+    } else if (market.verdict === "CAUTION" || hasMacroShock) {
+      divergenceLevel = "MODERATE";
+      hedgeNote = `MODERATE EVENT-RISK OVERLAP: ${market.symbol} (${market.verdict}, ${market.annualizedFundingAprPct >= 0 ? "+" : ""}${market.annualizedFundingAprPct}% APR) overlaps with active crypto/macro prediction odds. Monitor Mark-Oracle basis prior to adding leverage.`;
+    }
+  }
+
+  return {
+    divergenceLevel,
+    matchedMarketsCount: relevant.length,
+    hedgeNote,
+    topEvents: selected.map((pm) => ({
+      slug: pm.slug,
+      venue: pm.venue,
+      question: pm.question,
+      yesProbabilityPct: round2(pm.yesPrice * 100),
+      volume24hUsd: Math.round(pm.volume24hUsd),
+    })),
+  };
+}
+
+/**
+ * Dedicated Pre-Trade Perpetual Risk Guard synthesizing P3B risk factor scoring,
+ * recommended max leverage cap, liquidation safety margin (net of basis & 7-day adverse carry),
+ * Solana Mainnet-Beta L1 JLP/Drift on-chain gate, and prediction-market event-risk divergence.
+ */
+export function buildPerpsPreTradeRiskGuard(params: {
+  target: PerpMarketSnapshot;
+  peers: PerpMarketSnapshot[];
+  predictions: PredictionMarketSnapshot[];
+  onchainHealth?: SolanaOnchainPerpsHealthReport | null;
+  dataSource: DataSourceMode;
+  side?: PerpTradeSide | null;
+  leverage?: number;
+  notionalUsd?: number;
+  nowMs?: number;
+}): PerpsPreTradeRiskGuardReport {
+  const effectiveNow = params.nowMs ?? (params.dataSource === "fixture_demo" ? FIXTURE_NOW_MS : Date.now());
+  const generatedAt = new Date(effectiveNow).toISOString();
+  const evaluatedSide: PerpTradeSide | null = params.side ?? null;
+  const requestedLeverage = round2(Math.max(1, Math.min(50, params.leverage ?? 3)));
+  const notionalUsd = round2(Math.max(10, Math.min(10_000_000, params.notionalUsd ?? 5_000)));
+
+  const market = analyzePerpMarket(params.target, evaluatedSide);
+  const eventRiskContext = buildEventRiskContext(market, params.predictions);
+  const onchainGate: PreTradeVerdict | null = params.onchainHealth?.preTradeGate ?? null;
+
+  const recommendedMaxLeverage = computeRecommendedMaxLeverage({
+    preTradeRiskScore: market.preTradeRiskScore,
+    openInterestUsd: market.openInterestUsd,
+    volume24hUsd: market.volume24hUsd,
+    change24hPct: market.change24hPct,
+    onchainGate,
+    eventDivergenceLevel: eventRiskContext.divergenceLevel,
+  });
+
+  // Liquidation safety margin model (tiered conservative MMR: 5% deep perps, 10% sub-$2M OI)
+  const initialMarginPct = round2(100 / requestedLeverage);
+  const maintenanceMarginPct = market.openInterestUsd < 2_000_000 ? 10.0 : 5.0;
+  const grossBufferToLiqPct = round2(Math.max(0, initialMarginPct - maintenanceMarginPct));
+  const basisDragPct = round4(Math.abs(market.markOracleBasisBps) / 100);
+  const dailyFundingRatePct = round4(market.annualizedFundingAprPct / 365);
+
+  let adverse7dFundingDragPct = 0;
+  let carryDirection: "PAYING" | "RECEIVING" | "NEUTRAL" = "NEUTRAL";
+  if (evaluatedSide === "LONG") {
+    adverse7dFundingDragPct = round4(Math.max(0, dailyFundingRatePct * 7));
+    carryDirection = dailyFundingRatePct > 0.005 ? "PAYING" : dailyFundingRatePct < -0.005 ? "RECEIVING" : "NEUTRAL";
+  } else if (evaluatedSide === "SHORT") {
+    adverse7dFundingDragPct = round4(Math.max(0, -dailyFundingRatePct * 7));
+    carryDirection = dailyFundingRatePct < -0.005 ? "PAYING" : dailyFundingRatePct > 0.005 ? "RECEIVING" : "NEUTRAL";
+  } else {
+    adverse7dFundingDragPct = round4(Math.abs(dailyFundingRatePct * 7));
+    carryDirection = Math.abs(dailyFundingRatePct) > 0.005 ? "PAYING" : "NEUTRAL";
+  }
+
+  const effectiveLiquidationSafetyMarginPct = round2(
+    Math.max(0, grossBufferToLiqPct - basisDragPct - adverse7dFundingDragPct),
+  );
+  const liquidationBufferBps = Math.round(effectiveLiquidationSafetyMarginPct * 100);
+  const estimatedLiquidationPriceUsd =
+    evaluatedSide === "SHORT"
+      ? roundPrice(market.markPriceUsd * (1 + effectiveLiquidationSafetyMarginPct / 100))
+      : roundPrice(market.markPriceUsd * Math.max(0, 1 - effectiveLiquidationSafetyMarginPct / 100));
+  const ref24hVolPct = Math.max(2.0, Math.abs(market.change24hPct));
+  const safetyMultipleVs24hMove = round2(effectiveLiquidationSafetyMarginPct / ref24hVolPct);
+
+  let leverageUtilizationStatus: LeverageUtilizationStatus = "WITHIN_SAFE_ENVELOPE";
+  if (requestedLeverage > recommendedMaxLeverage * 1.5 || effectiveLiquidationSafetyMarginPct < 5) {
+    leverageUtilizationStatus = "BREACH_DANGEROUS";
+  } else if (requestedLeverage > recommendedMaxLeverage || effectiveLiquidationSafetyMarginPct < 12) {
+    leverageUtilizationStatus = "EXCEEDS_RECOMMENDED_CAP";
+  }
+
+  const signedDailyRateForSide =
+    evaluatedSide === "SHORT" ? -dailyFundingRatePct : dailyFundingRatePct;
+  const estimatedDailyFundingUsd = round2(notionalUsd * (signedDailyRateForSide / 100));
+  const estimated7dFundingUsd = round2(estimatedDailyFundingUsd * 7);
+  const notionalShareOfOiPct =
+    market.openInterestUsd > 0 ? round4((notionalUsd / market.openInterestUsd) * 100) : 100;
+
+  // Build standardized P3B + sentinel risk flags
+  const flagSet = new Set<string>(market.riskFlags);
+  if (market.absCarryAprPct >= 60) flagSet.add("EXTREME_FUNDING_APR");
+  else if (market.absCarryAprPct >= 25) flagSet.add("ELEVATED_FUNDING_APR");
+  if (Math.abs(market.markOracleBasisBps) >= 100) flagSet.add("CRITICAL_BASIS_DISLOCATION");
+  else if (Math.abs(market.markOracleBasisBps) >= 35) flagSet.add("ELEVATED_BASIS_SPREAD");
+  if (market.openInterestUsd < 250_000) flagSet.add("THIN_OPEN_INTEREST");
+  if (market.factorBreakdown.turnoverOverhang >= 6) flagSet.add("STICKY_OI_TURNOVER");
+
+  // Escalate verdict & effective risk score fail-closed when leverage / L1 / OI share / event risk breach
+  const escalationReasons: string[] = [];
+  let effectiveRiskScore = market.preTradeRiskScore;
+  let verdict: PreTradeVerdict = market.verdict;
+
+  if (onchainGate === "BLOCK") {
+    flagSet.add("SOLANA_L1_GATE_BLOCK");
+    escalationReasons.push(
+      `Solana Mainnet-Beta L1 on-chain gate is BLOCK (${params.onchainHealth?.l1Status ?? "DEGRADED"})`,
+    );
+    effectiveRiskScore = Math.max(effectiveRiskScore, 80);
+    verdict = "BLOCK";
+  } else if (onchainGate === "CAUTION") {
+    flagSet.add("SOLANA_L1_GATE_CAUTION");
+    escalationReasons.push(
+      `Solana Mainnet-Beta L1 on-chain gate is CAUTION (${params.onchainHealth?.l1Status ?? "PARTIAL"})`,
+    );
+    effectiveRiskScore = Math.min(100, effectiveRiskScore + 10);
+    if (verdict === "SAFE") verdict = "CAUTION";
+  }
+
+  if (leverageUtilizationStatus === "BREACH_DANGEROUS") {
+    flagSet.add("LEVERAGE_LIQUIDATION_BREACH");
+    escalationReasons.push(
+      `Requested ${requestedLeverage}x leverage breaches recommended ${recommendedMaxLeverage}x cap with ${effectiveLiquidationSafetyMarginPct}% net liquidation margin`,
+    );
+    effectiveRiskScore = Math.max(effectiveRiskScore, 70);
+    verdict = "BLOCK";
+  } else if (leverageUtilizationStatus === "EXCEEDS_RECOMMENDED_CAP") {
+    flagSet.add("EXCEEDS_RECOMMENDED_LEVERAGE");
+    escalationReasons.push(
+      `Requested ${requestedLeverage}x leverage exceeds recommended ${recommendedMaxLeverage}x risk ceiling`,
+    );
+    effectiveRiskScore = Math.min(100, Math.max(effectiveRiskScore + 12, PRE_TRADE_VERDICT_THRESHOLDS.SAFE_MAX + 1));
+    if (verdict === "SAFE") verdict = "CAUTION";
+  }
+
+  if (notionalShareOfOiPct >= 15) {
+    flagSet.add("OVERSIZED_VS_OPEN_INTEREST");
+    escalationReasons.push(
+      `Notional $${notionalUsd.toLocaleString("en-US")} represents ${notionalShareOfOiPct}% of open interest`,
+    );
+    effectiveRiskScore = Math.max(effectiveRiskScore, 72);
+    verdict = "BLOCK";
+  } else if (notionalShareOfOiPct >= 5) {
+    flagSet.add("OVERSIZED_VS_OPEN_INTEREST");
+    escalationReasons.push(
+      `Notional $${notionalUsd.toLocaleString("en-US")} represents ${notionalShareOfOiPct}% of open interest`,
+    );
+    effectiveRiskScore = Math.min(100, effectiveRiskScore + 10);
+    if (verdict === "SAFE") verdict = "CAUTION";
+  }
+
+  if (eventRiskContext.divergenceLevel === "HIGH") {
+    flagSet.add("PREDICTION_EVENT_RISK_HIGH");
+    escalationReasons.push("Prediction markets price high event-risk divergence against perp funding posture");
+    effectiveRiskScore = Math.min(100, effectiveRiskScore + 8);
+    if (verdict === "SAFE") verdict = "CAUTION";
+  }
+
+  // Keep verdict synchronized with effectiveRiskScore thresholds
+  const scoreVerdict = scoreToPreTradeVerdict(effectiveRiskScore);
+  if (scoreVerdict === "BLOCK" || verdict === "BLOCK") verdict = "BLOCK";
+  else if (scoreVerdict === "CAUTION" || verdict === "CAUTION") verdict = "CAUTION";
+  else verdict = "SAFE";
+
+  const riskLevel = scoreToRiskLevel(effectiveRiskScore);
+  const verdictEscalated = verdict !== market.verdict || escalationReasons.length > 0;
+  const flags = Array.from(flagSet);
+
+  const advisory = verdictEscalated
+    ? `Read-only pre-trade risk guard [${verdict}] on ${market.symbol}${evaluatedSide ? ` (${evaluatedSide})` : ""} at ${requestedLeverage}x: recommended max leverage ${recommendedMaxLeverage}x, net liquidation margin ${effectiveLiquidationSafetyMarginPct}% (${safetyMultipleVs24hMove}x 24h move). Escalations: ${escalationReasons.join("; ")}.`
+    : `${market.directionalAdvisory} Evaluated at ${requestedLeverage}x leverage against ${recommendedMaxLeverage}x recommended cap with ${effectiveLiquidationSafetyMarginPct}% net liquidation safety margin (${safetyMultipleVs24hMove}x 24h move).`;
+
+  const alternatives: PreTradeAlternativeMarket[] = params.peers
+    .filter((p) => p.symbol.toUpperCase() !== market.symbol.toUpperCase())
+    .map((p) => {
+      const a = analyzePerpMarket(p, evaluatedSide);
+      return {
+        symbol: a.symbol,
+        venue: a.venue,
+        annualizedFundingAprPct: a.annualizedFundingAprPct,
+        markOracleBasisBps: a.markOracleBasisBps,
+        openInterestUsd: a.openInterestUsd,
+        preTradeRiskScore: a.preTradeRiskScore,
+        verdict: a.verdict,
+        recommendedMaxLeverage: computeRecommendedMaxLeverage({
+          preTradeRiskScore: a.preTradeRiskScore,
+          openInterestUsd: a.openInterestUsd,
+          volume24hUsd: a.volume24hUsd,
+          change24hPct: a.change24hPct,
+          onchainGate,
+        }),
+      };
+    })
+    .sort((a, b) => a.preTradeRiskScore - b.preTradeRiskScore || b.openInterestUsd - a.openInterestUsd)
+    .slice(0, 4);
+
+  const attestation = buildMemoAttestation(
+    "pretrade-guard",
+    market.symbol,
+    `${evaluatedSide ?? "NEUTRAL"}_${verdict}_${recommendedMaxLeverage}X`,
+    {
+      symbol: market.symbol,
+      evaluatedSide,
+      requestedLeverage,
+      recommendedMaxLeverage,
+      effectiveRiskScore,
+      verdict,
+      effectiveLiquidationSafetyMarginPct,
+      annualizedFundingAprPct: market.annualizedFundingAprPct,
+      markOracleBasisBps: market.markOracleBasisBps,
+      onchainGate,
+      eventDivergenceLevel: eventRiskContext.divergenceLevel,
+    },
+  );
+
+  return {
+    schemaVersion: "1.0.0",
+    generatedAt,
+    dataSource: params.dataSource,
+    market,
+    guard: {
+      evaluatedSide,
+      baseMarketRiskScore: market.preTradeRiskScore,
+      effectiveRiskScore,
+      riskLevel,
+      baseVerdict: market.verdict,
+      verdict,
+      verdictEscalated,
+      escalationReasons,
+      recommendedMaxLeverage,
+      flags,
+      factorBreakdown: market.factorBreakdown,
+      advisory,
+    },
+    liquidationMargin: {
+      requestedLeverage,
+      recommendedMaxLeverage,
+      leverageUtilizationStatus,
+      initialMarginPct,
+      maintenanceMarginPct,
+      grossBufferToLiqPct,
+      basisDragPct,
+      adverse7dFundingDragPct,
+      effectiveLiquidationSafetyMarginPct,
+      liquidationBufferBps,
+      estimatedLiquidationPriceUsd,
+      safetyMultipleVs24hMove,
+    },
+    carryImpact: {
+      notionalUsd,
+      dailyFundingRatePct,
+      estimatedDailyFundingUsd,
+      estimated7dFundingUsd,
+      carryDirection,
+      notionalShareOfOiPct,
+    },
+    solanaL1Gate: {
+      checked: !!params.onchainHealth,
+      l1Status: params.onchainHealth?.l1Status ?? null,
+      preTradeGate: onchainGate,
+      jlpAumUsd: params.onchainHealth?.jlpPool.aumUsd ?? null,
+      slot: params.onchainHealth?.chain.slot ?? null,
+    },
+    eventRiskContext,
+    alternatives,
+    decisionDigest: attestation.decisionDigest,
     attestation,
     disclaimer: READ_ONLY_DISCLAIMER,
   };

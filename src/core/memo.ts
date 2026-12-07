@@ -39,7 +39,7 @@ function utf8ToBase64(str: string): string {
  * decision attestation with `keys: []` (zero private keys / zero signers held by server).
  */
 export function buildMemoAttestation(
-  scope: "perps-radar" | "pred-depth" | "cross-div" | "compare-matrix",
+  scope: "perps-radar" | "pred-depth" | "cross-div" | "compare-matrix" | "onchain-health" | "pretrade-guard",
   subject: string,
   verdict: string,
   decisionPayload: Record<string, unknown>,

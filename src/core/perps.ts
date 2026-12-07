@@ -81,7 +81,7 @@ async function fetchJsonWithTimeout<T>(
     const res = await fetcher(url, {
       headers: {
         accept: "application/json",
-        "user-agent": "solana-perps-pred-sentinel/0.1.0",
+        "user-agent": "solana-perps-pred-sentinel/0.2.0",
       },
       signal: ctrl.signal,
     });

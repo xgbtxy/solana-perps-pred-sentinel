@@ -6,6 +6,11 @@ export const SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 export const PLACEHOLDER_SOLANA_PAY_TO = "11111111111111111111111111111111";
 
+export const JUPITER_PERPS_PROGRAM_ID = "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu";
+export const JUPITER_JLP_POOL_ADDRESS = "5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq";
+export const DRIFT_V2_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH";
+export const DRIFT_STATE_PDA = "5zpq7DvB6UdFFvpmBPspGPNfUGoBRRCE2HHg5u3gxcsN";
+
 export const READ_ONLY_DISCLAIMER =
   "Read-only Solana perpetuals & prediction market analytics. Holds zero private keys, executes zero trades, provides no custody, and is not financial, investment, or event-wagering advice.";
 
@@ -44,6 +49,15 @@ export interface PerpMarketSnapshot {
 
 export type CrowdingSide = "LONG_CROWDED" | "SHORT_CROWDED" | "BALANCED";
 export type CarryRegime = "CASH_AND_CARRY_SHORT_PERP" | "REVERSE_CARRY_LONG_PERP" | "NEUTRAL";
+export type PerpTradeSide = "LONG" | "SHORT";
+export type PreTradeVerdict = "SAFE" | "CAUTION" | "BLOCK";
+
+export interface PreTradeFactorBreakdown {
+  fundingCrowding: number; // 0..45
+  basisDislocation: number; // 0..30
+  liquidityFragility: number; // 0..15
+  turnoverOverhang: number; // 0..10
+}
 
 export interface PerpAnalyticsItem {
   symbol: string;
@@ -68,6 +82,11 @@ export interface PerpAnalyticsItem {
   squeezeRiskScore: number;
   riskLevel: RiskLevel;
   riskFlags: string[];
+  evaluatedSide: PerpTradeSide | null;
+  preTradeRiskScore: number;
+  verdict: PreTradeVerdict;
+  factorBreakdown: PreTradeFactorBreakdown;
+  directionalAdvisory: string;
 }
 
 export interface PerpsFundingRadarReport {
@@ -82,6 +101,10 @@ export interface PerpsFundingRadarReport {
     highSqueezeRiskCount: number;
     topAbsCarryAprPct: number;
     maxAbsBasisBps: number;
+    evaluatedSide: PerpTradeSide | null;
+    safeCount: number;
+    cautionCount: number;
+    blockCount: number;
   };
   items: PerpAnalyticsItem[];
   topCarryOpportunities: Array<{
@@ -92,6 +115,7 @@ export interface PerpsFundingRadarReport {
     markOracleBasisBps: number;
     squeezeRiskScore: number;
     riskLevel: RiskLevel;
+    verdict: PreTradeVerdict;
   }>;
   decisionDigest: string;
   attestation: SolanaMemoAttestation;
@@ -241,6 +265,13 @@ export interface CrossMarketDivergenceReport {
       predictionObservation: string;
       invalidationTriggers: string[];
     };
+    preTradeVerdict: {
+      evaluatedSide: PerpTradeSide | null;
+      verdict: PreTradeVerdict;
+      preTradeRiskScore: number;
+      factorBreakdown: PreTradeFactorBreakdown;
+      crossMarketRiskNote: string;
+    };
   };
   decisionDigest: string;
   attestation: SolanaMemoAttestation;
@@ -286,6 +317,193 @@ export interface MarketCompareMatrixReport {
     summary: string;
   };
   comparisonDigest: string;
+  attestation: SolanaMemoAttestation;
+  disclaimer: string;
+}
+
+export type SolanaOnchainL1Status =
+  | "HEALTHY"
+  | "DEGRADED_PARTIAL_ACCOUNTS"
+  | "UNHEALTHY_ONCHAIN_STATE"
+  | "DEGRADED_RPC_FALLBACK";
+
+export interface JlpCustodyOnchainInfo {
+  address: string;
+  symbol: string;
+  mint: string;
+  tokenAccount: string;
+  decimals: number;
+  isStable: boolean;
+  poolVerified: boolean;
+  vaultMintVerified: boolean;
+  accountBytes: number;
+  lamports: number;
+  vaultRawAmount: string | null;
+  vaultTokenBalance: number | null;
+}
+
+export interface SolanaProgramHealthInfo {
+  name: string;
+  programId: string;
+  executable: boolean;
+  lamports: number;
+  owner: string | null;
+  stateAccount?: {
+    address: string;
+    dataBytes: number;
+    ownerVerified: boolean;
+  };
+}
+
+export interface SolanaOnchainSnapshot {
+  rpcEndpoint: string | null;
+  slot: number;
+  epoch: number;
+  slotIndex: number;
+  slotsInEpoch: number;
+  programs: SolanaProgramHealthInfo[];
+  jlpPool: {
+    address: string;
+    name: string;
+    ownerVerified: boolean;
+    dataBytes: number;
+    aumUsd: number;
+    aumUsdRaw: string;
+    custodyCount: number;
+    decodedFields: string[];
+    custodies: JlpCustodyOnchainInfo[];
+  };
+}
+
+export interface SolanaOnchainPerpsHealthReport {
+  schemaVersion: "1.0.0";
+  generatedAt: string;
+  dataSource: DataSourceMode;
+  l1Status: SolanaOnchainL1Status;
+  preTradeGate: PreTradeVerdict;
+  degraded: boolean;
+  failClosed: boolean;
+  degradationReason: string | null;
+  rpc: {
+    activeEndpoint: string | null;
+    primaryEndpoint: string;
+    backupEndpoints: string[];
+    fallbackUsed: boolean;
+    attemptedCount: number;
+    errors: string[];
+  };
+  chain: {
+    network: typeof SOLANA_MAINNET;
+    slot: number;
+    epoch: number;
+    slotIndex: number;
+    slotsInEpoch: number;
+    epochProgressPct: number;
+  };
+  programs: SolanaProgramHealthInfo[];
+  jlpPool: {
+    address: string;
+    name: string;
+    ownerVerified: boolean;
+    dataBytes: number;
+    aumUsd: number;
+    aumUsdRaw: string;
+    custodyCount: number;
+    stableCustodyVaultUsd: number;
+    decodedFields: string[];
+    custodies: JlpCustodyOnchainInfo[];
+  };
+  decisionDigest: string;
+  attestation: SolanaMemoAttestation;
+  disclaimer: string;
+}
+
+export type LeverageUtilizationStatus =
+  | "WITHIN_SAFE_ENVELOPE"
+  | "EXCEEDS_RECOMMENDED_CAP"
+  | "BREACH_DANGEROUS";
+
+export type EventDivergenceLevel = "LOW" | "MODERATE" | "HIGH";
+
+export interface PreTradeLiquidationMargin {
+  requestedLeverage: number;
+  recommendedMaxLeverage: number;
+  leverageUtilizationStatus: LeverageUtilizationStatus;
+  initialMarginPct: number;
+  maintenanceMarginPct: number;
+  grossBufferToLiqPct: number;
+  basisDragPct: number;
+  adverse7dFundingDragPct: number;
+  effectiveLiquidationSafetyMarginPct: number;
+  liquidationBufferBps: number;
+  estimatedLiquidationPriceUsd: number;
+  safetyMultipleVs24hMove: number;
+}
+
+export interface PreTradeCarryImpact {
+  notionalUsd: number;
+  dailyFundingRatePct: number;
+  estimatedDailyFundingUsd: number;
+  estimated7dFundingUsd: number;
+  carryDirection: "PAYING" | "RECEIVING" | "NEUTRAL";
+  notionalShareOfOiPct: number;
+}
+
+export interface PreTradeAlternativeMarket {
+  symbol: string;
+  venue: string;
+  annualizedFundingAprPct: number;
+  markOracleBasisBps: number;
+  openInterestUsd: number;
+  preTradeRiskScore: number;
+  verdict: PreTradeVerdict;
+  recommendedMaxLeverage: number;
+}
+
+export interface PreTradeEventRiskContext {
+  divergenceLevel: EventDivergenceLevel;
+  matchedMarketsCount: number;
+  hedgeNote: string;
+  topEvents: Array<{
+    slug: string;
+    venue: "Polymarket" | "Kalshi";
+    question: string;
+    yesProbabilityPct: number;
+    volume24hUsd: number;
+  }>;
+}
+
+export interface PerpsPreTradeRiskGuardReport {
+  schemaVersion: "1.0.0";
+  generatedAt: string;
+  dataSource: DataSourceMode;
+  market: PerpAnalyticsItem;
+  guard: {
+    evaluatedSide: PerpTradeSide | null;
+    baseMarketRiskScore: number;
+    effectiveRiskScore: number;
+    riskLevel: RiskLevel;
+    baseVerdict: PreTradeVerdict;
+    verdict: PreTradeVerdict;
+    verdictEscalated: boolean;
+    escalationReasons: string[];
+    recommendedMaxLeverage: number;
+    flags: string[];
+    factorBreakdown: PreTradeFactorBreakdown;
+    advisory: string;
+  };
+  liquidationMargin: PreTradeLiquidationMargin;
+  carryImpact: PreTradeCarryImpact;
+  solanaL1Gate: {
+    checked: boolean;
+    l1Status: SolanaOnchainL1Status | null;
+    preTradeGate: PreTradeVerdict | null;
+    jlpAumUsd: number | null;
+    slot: number | null;
+  };
+  eventRiskContext: PreTradeEventRiskContext;
+  alternatives: PreTradeAlternativeMarket[];
+  decisionDigest: string;
   attestation: SolanaMemoAttestation;
   disclaimer: string;
 }

@@ -4,6 +4,7 @@
 
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { buildPerpsFundingRadar } from "./core/analytics.js";
+import { fetchSolanaOnchainHealth } from "./core/onchain.js";
 import { fetchSolanaPerps } from "./core/perps.js";
 import { fetchPredictionCatalog } from "./core/prediction.js";
 import {
@@ -32,25 +33,34 @@ import {
   readPaymentHeader,
   resolvePayTo,
   usdToAtomic,
+  utf8ToBase64,
   verifyPayment,
+  type PaymentRequirements,
+  type SettleResult,
   type X402Env,
 } from "./x402.js";
 
 export const API_ROUTES: Record<string, PaidTool> = {
   "/api/perps-funding-radar": "perps_funding_radar",
+  "/api/pretrade-risk": "perps_pretrade_risk_guard",
   "/api/prediction-depth-audit": "prediction_depth_audit",
   "/api/cross-market-divergence": "cross_market_divergence",
   "/api/market-compare-matrix": "market_compare_matrix",
+  "/api/solana-onchain-perps-health": "solana_onchain_perps_health",
 };
+
+export const GET_AND_POST_API_ROUTES = new Set<string>(["/api/pretrade-risk"]);
 
 export const TOOL_ROUTES: Record<PaidTool, string> = {
   perps_funding_radar: "/api/perps-funding-radar",
+  perps_pretrade_risk_guard: "/api/pretrade-risk",
   prediction_depth_audit: "/api/prediction-depth-audit",
   cross_market_divergence: "/api/cross-market-divergence",
   market_compare_matrix: "/api/market-compare-matrix",
+  solana_onchain_perps_health: "/api/solana-onchain-perps-health",
 };
 
-export type Env = X402Env & { CONTACT_EMAIL?: string };
+export type Env = X402Env & { CONTACT_EMAIL?: string; SOLANA_RPC_URL?: string };
 
 interface RpcCall {
   id?: unknown;
@@ -146,8 +156,9 @@ export function discoveryManifest(
   };
 
   for (const [path, tool] of Object.entries(API_ROUTES)) {
+    const allowGet = GET_AND_POST_API_ROUTES.has(path);
     endpoints[path] = {
-      method: "POST",
+      method: allowGet ? "GET, POST" : "POST",
       url: `${safeOrigin}${path}`,
       tool,
       paid: true,
@@ -233,6 +244,11 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
           default: 20,
           description: "Maximum number of perpetual markets to return from 1 to 50",
         },
+        side: {
+          type: "string",
+          enum: ["LONG", "SHORT"],
+          description: "Optional directional exposure side LONG or SHORT for read-only pre-trade risk verdict",
+        },
         demo: {
           type: "boolean",
           description: "Set true to evaluate against built-in deterministic offline fixtures",
@@ -264,6 +280,87 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
         "summary",
         "items",
         "topCarryOpportunities",
+        "decisionDigest",
+        "attestation",
+        "disclaimer",
+      ],
+    },
+  },
+  perps_pretrade_risk_guard: {
+    req: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        symbol: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          default: "SOL-PERP",
+          description: "Solana perpetual ticker or base asset such as SOL-PERP, BTC-PERP, ETH-PERP, or WIF-PERP",
+        },
+        side: {
+          type: "string",
+          enum: ["LONG", "SHORT"],
+          description: "Optional directional exposure side LONG or SHORT for carry and liquidation price modeling",
+        },
+        leverage: {
+          type: "number",
+          minimum: 1,
+          maximum: 50,
+          default: 3,
+          description: "Requested position leverage multiplier from 1 to 50 for liquidation safety margin stress testing",
+        },
+        notional_usd: {
+          type: "number",
+          minimum: 10,
+          maximum: 10000000,
+          default: 5000,
+          description: "Target position notional size in USD from 10 to 10000000 for daily carry and OI share diagnostics",
+        },
+        include_onchain: {
+          type: "boolean",
+          default: true,
+          description: "Set true or omit to enforce live Solana Mainnet-Beta L1 JLP and Drift on-chain pre-trade gating",
+        },
+        demo: {
+          type: "boolean",
+          description: "Set true to evaluate against built-in deterministic offline fixtures",
+        },
+        sample: {
+          type: "boolean",
+          description: "Set true to request a free deterministic sample preview",
+        },
+      },
+    },
+    res: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        schemaVersion: { type: "string" },
+        generatedAt: { type: "string" },
+        dataSource: { type: "string", enum: ["live", "fixture_demo", "fixture_fallback"] },
+        market: { type: "object" },
+        guard: { type: "object" },
+        liquidationMargin: { type: "object" },
+        carryImpact: { type: "object" },
+        solanaL1Gate: { type: "object" },
+        eventRiskContext: { type: "object" },
+        alternatives: { type: "array", items: { type: "object" } },
+        decisionDigest: { type: "string" },
+        attestation: ATTESTATION_SCHEMA,
+        disclaimer: { type: "string" },
+      },
+      required: [
+        "schemaVersion",
+        "generatedAt",
+        "dataSource",
+        "market",
+        "guard",
+        "liquidationMargin",
+        "carryImpact",
+        "solanaL1Gate",
+        "eventRiskContext",
+        "alternatives",
         "decisionDigest",
         "attestation",
         "disclaimer",
@@ -341,6 +438,11 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
           minLength: 1,
           maxLength: 96,
           description: "Optional Polymarket or Kalshi slug paired against the perpetual leg",
+        },
+        side: {
+          type: "string",
+          enum: ["LONG", "SHORT"],
+          description: "Optional directional exposure side LONG or SHORT for read-only pre-trade risk verdict",
         },
         demo: {
           type: "boolean",
@@ -435,13 +537,75 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
       ],
     },
   },
+  solana_onchain_perps_health: {
+    req: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        include_custodies: {
+          type: "boolean",
+          default: true,
+          description: "Set true or omit to include all 6 decoded Jupiter JLP Custody accounts and SPL Token vault balances",
+        },
+        demo: {
+          type: "boolean",
+          description: "Set true to evaluate against built-in deterministic offline fixtures",
+        },
+        sample: {
+          type: "boolean",
+          description: "Set true to request a free deterministic sample preview",
+        },
+      },
+    },
+    res: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        schemaVersion: { type: "string" },
+        generatedAt: { type: "string" },
+        dataSource: { type: "string", enum: ["live", "fixture_demo", "fixture_fallback"] },
+        l1Status: {
+          type: "string",
+          enum: ["HEALTHY", "DEGRADED_PARTIAL_ACCOUNTS", "UNHEALTHY_ONCHAIN_STATE", "DEGRADED_RPC_FALLBACK"],
+        },
+        preTradeGate: { type: "string", enum: ["SAFE", "CAUTION", "BLOCK"] },
+        degraded: { type: "boolean" },
+        failClosed: { type: "boolean" },
+        degradationReason: { type: ["string", "null"] },
+        rpc: { type: "object" },
+        chain: { type: "object" },
+        programs: { type: "array", items: { type: "object" } },
+        jlpPool: { type: "object" },
+        decisionDigest: { type: "string" },
+        attestation: ATTESTATION_SCHEMA,
+        disclaimer: { type: "string" },
+      },
+      required: [
+        "schemaVersion",
+        "generatedAt",
+        "dataSource",
+        "l1Status",
+        "preTradeGate",
+        "degraded",
+        "failClosed",
+        "degradationReason",
+        "rpc",
+        "chain",
+        "programs",
+        "jlpPool",
+        "decisionDigest",
+        "attestation",
+        "disclaimer",
+      ],
+    },
+  },
 };
 
 export function openApiSpec(origin: string, env: Env) {
   const paths: Record<string, unknown> = {};
   for (const [path, tool] of Object.entries(API_ROUTES)) {
     const amount = Number(PRICES[tool]).toFixed(6);
-    paths[path] = {
+    const pathItem: Record<string, unknown> = {
       post: {
         operationId: tool,
         summary: TOOL_DESCRIPTIONS[tool],
@@ -464,6 +628,33 @@ export function openApiSpec(origin: string, env: Env) {
         },
       },
     };
+    if (GET_AND_POST_API_ROUTES.has(path)) {
+      const reqSchema = API_SCHEMAS[tool].req as { properties?: Record<string, unknown> };
+      pathItem.get = {
+        operationId: `${tool}_get`,
+        summary: TOOL_DESCRIPTIONS[tool],
+        tags: ["Solana Perpetuals", "Prediction Markets", "MCP"],
+        "x-payment-info": {
+          price: { mode: "fixed", currency: "USD", amount },
+          protocols: [{ x402: {} }],
+        },
+        parameters: Object.entries(reqSchema.properties ?? {}).map(([name, schema]) => ({
+          name,
+          in: "query",
+          required: false,
+          schema,
+        })),
+        responses: {
+          "200": {
+            description: "Successful read-only Solana Perps Pre-Trade Risk Guard JSON analysis with Memo v2 attestation",
+            content: { "application/json": { schema: API_SCHEMAS[tool].res } },
+          },
+          "400": { description: "Invalid or out-of-range query parameter" },
+          "402": { description: "Payment Required (x402 v2 Solana Mainnet USDC)" },
+        },
+      };
+    }
+    paths[path] = pathItem;
   }
 
   return {
@@ -472,9 +663,9 @@ export function openApiSpec(origin: string, env: Env) {
       title: SERVICE_NAME,
       version: SERVICE_VERSION,
       description:
-        "Autonomous Solana perpetuals funding/basis arbitrage radar & prediction market orderbook depth/divergence sentinel settled in Solana Mainnet USDC via x402 v2. Read-only analytics; zero private keys; unsigned Solana Memo v2 attestations.",
+        "Autonomous Solana Mainnet-Beta L1 JLP/Drift on-chain verifier, perpetuals funding/basis pre-trade leverage & liquidation risk guard, and prediction market orderbook depth/divergence sentinel settled in Solana Mainnet USDC via x402 v2. Read-only analytics; zero private keys; unsigned Solana Memo v2 attestations.",
       "x-guidance":
-        "Call POST /api/perps-funding-radar ($0.01), POST /api/prediction-depth-audit ($0.01), POST /api/cross-market-divergence ($0.02), or POST /api/market-compare-matrix ($0.02) using x402 v2 Solana USDC, or append ?sample=true for a free deterministic sample. Browse GET /api/catalog or connect MCP clients to POST /mcp.",
+        "Call GET/POST /api/pretrade-risk ($0.01), POST /api/solana-onchain-perps-health ($0.01), POST /api/perps-funding-radar ($0.01), POST /api/prediction-depth-audit ($0.01), POST /api/cross-market-divergence ($0.02), or POST /api/market-compare-matrix ($0.02) using x402 v2 Solana USDC, or append ?sample=true for a free deterministic sample. Browse GET /api/catalog or connect MCP clients to POST /mcp.",
       contact: { email: env.CONTACT_EMAIL || "xgbtxy@users.noreply.github.com" },
     },
     servers: [{ url: origin }],
@@ -482,15 +673,59 @@ export function openApiSpec(origin: string, env: Env) {
   };
 }
 
+function parseBoolQueryParam(name: string, raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  throw new Error(`${name} must be a boolean`);
+}
+
+function parseNumberQueryParam(name: string, raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error(`${name} must be a finite number`);
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) throw new Error(`${name} must be a finite number`);
+  return n;
+}
+
+function parsePretradeRiskQuery(url: URL): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of url.searchParams.entries()) {
+    if (k === "symbol") {
+      out.symbol = v;
+    } else if (k === "side") {
+      out.side = v;
+    } else if (k === "leverage") {
+      out.leverage = parseNumberQueryParam("leverage", v);
+    } else if (k === "notional_usd") {
+      out.notional_usd = parseNumberQueryParam("notional_usd", v);
+    } else if (k === "include_onchain") {
+      out.include_onchain = parseBoolQueryParam("include_onchain", v);
+    } else if (k === "demo") {
+      out.demo = parseBoolQueryParam("demo", v);
+    } else if (k === "sample") {
+      out.sample = parseBoolQueryParam("sample", v);
+    } else {
+      throw new Error(`unknown parameter "${k}" for perps_pretrade_risk_guard`);
+    }
+  }
+  return out;
+}
+
 async function attachSettlement(
   res: Response,
-  settle: (() => Promise<Record<string, unknown> | null>) | null,
+  settle: (() => Promise<SettleResult>) | null,
+  reqSpec: PaymentRequirements | null,
 ): Promise<Response> {
   if (!settle) return res;
   const r = await settle();
-  if (!r) return res;
+  if (!r.ok) {
+    return reqSpec
+      ? paymentRequiredResponse(reqSpec, r.error)
+      : Response.json({ error: r.error }, { status: 402 });
+  }
   const h = new Headers(res.headers);
-  h.set("PAYMENT-RESPONSE", btoa(JSON.stringify(r)));
+  h.set("PAYMENT-RESPONSE", utf8ToBase64(JSON.stringify(r.receipt)));
   return new Response(res.body, { status: res.status, headers: h });
 }
 
@@ -537,7 +772,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     const lines = [
       `# ${SERVICE_NAME} (v${SERVICE_VERSION})`,
       "",
-      `> Autonomous Solana perpetuals funding/basis arbitrage radar & prediction market orderbook depth/divergence sentinel settled in Solana Mainnet USDC (${SOLANA_MAINNET}, ${SOLANA_USDC_MINT}) via x402 v2.`,
+      `> Autonomous Solana Mainnet-Beta L1 JLP Pool & Perps program verifier, pre-trade SAFE/CAUTION/BLOCK funding/basis radar & prediction market orderbook depth/divergence sentinel settled in Solana Mainnet USDC (${SOLANA_MAINNET}, ${SOLANA_USDC_MINT}) via x402 v2.`,
       "",
       `- Interactive Terminal (HTML via Accept: text/html): ${url.origin}/`,
       `- Free Live/Demo Market Catalog (supports ?demo=1): ${url.origin}/api/catalog`,
@@ -550,12 +785,13 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
         (t) => `- \`${t}\` ($${PRICES[t]} USDC): ${TOOL_DESCRIPTIONS[t]}`,
       ),
       "",
-      "## REST Routes (POST)",
+      "## REST Routes (GET/POST)",
       ...Object.entries(API_ROUTES).map(
-        ([path, tool]) => `- \`POST ${path}\` -> \`${tool}\` ($${PRICES[tool]} USDC)`,
+        ([path, tool]) =>
+          `- \`${GET_AND_POST_API_ROUTES.has(path) ? "GET/POST" : "POST"} ${path}\` -> \`${tool}\` ($${PRICES[tool]} USDC)`,
       ),
       "",
-      "Pass `{\"sample\": true}` in MCP `tools/call` or `?sample=true` on POST `/api/*` routes for a free deterministic offline sample.",
+      "Pass `{\"sample\": true}` in MCP `tools/call` or `?sample=true` on `/api/*` routes for a free deterministic offline sample.",
       "",
       `Disclaimer: ${READ_ONLY_DISCLAIMER}`,
     ];
@@ -596,9 +832,10 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       return new Response("method not allowed", { status: 405, headers: { allow: "GET, OPTIONS" } });
     }
     const demo = url.searchParams.get("demo") === "1" || url.searchParams.get("demo") === "true";
-    const [perpsRes, predRes] = await Promise.all([
+    const [perpsRes, predRes, onchainReport] = await Promise.all([
       fetchSolanaPerps({ demo }, fetcher),
       fetchPredictionCatalog({ demo }, fetcher),
+      fetchSolanaOnchainHealth({ demo, customRpcUrl: env.SOLANA_RPC_URL }, fetcher),
     ]);
     const radar = buildPerpsFundingRadar(perpsRes.markets, perpsRes.dataSource, { limit: 20 });
     return Response.json({
@@ -606,8 +843,19 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       generatedAt: radar.generatedAt,
       perpsSource: perpsRes.dataSource,
       predictionsSource: predRes.dataSource,
+      onchainSource: onchainReport.dataSource,
       perpsCount: radar.items.length,
       predictionsCount: predRes.markets.length,
+      solanaL1: {
+        l1Status: onchainReport.l1Status,
+        preTradeGate: onchainReport.preTradeGate,
+        degraded: onchainReport.degraded,
+        failClosed: onchainReport.failClosed,
+        degradationReason: onchainReport.degradationReason,
+        chain: onchainReport.chain,
+        programs: onchainReport.programs,
+        jlpPool: onchainReport.jlpPool,
+      },
       perps: radar.items,
       predictions: predRes.markets.slice(0, 20).map((m) => ({
         marketId: m.marketId,
@@ -627,8 +875,12 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
 
   const apiTool = API_ROUTES[url.pathname];
   if (apiTool) {
-    if (request.method !== "POST") {
-      return new Response("method not allowed", { status: 405, headers: { allow: "POST, OPTIONS" } });
+    const allowGet = GET_AND_POST_API_ROUTES.has(url.pathname);
+    if (request.method !== "POST" && !(allowGet && request.method === "GET")) {
+      return new Response("method not allowed", {
+        status: 405,
+        headers: { allow: allowGet ? "GET, POST, OPTIONS" : "POST, OPTIONS" },
+      });
     }
     const sampleQuery = url.searchParams.get("sample") === "true";
     const dryRun = isFreeDryRun(env);
@@ -647,13 +899,23 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     // 3. Parse & validate parameters BEFORE calling facilitator /verify (zero facilitator/upstream waste on 400!)
     let body: Record<string, unknown> = {};
     try {
-      const raw = await request.text();
-      if (raw.trim()) {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return Response.json({ error: "request body must be a JSON object" }, { status: 400 });
+      if (request.method === "GET") {
+        body = parsePretradeRiskQuery(url);
+      } else {
+        const raw = await request.text();
+        if (raw.trim()) {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return Response.json({ error: "request body must be a JSON object" }, { status: 400 });
+          }
+          body = parsed as Record<string, unknown>;
         }
-        body = parsed as Record<string, unknown>;
+      }
+      if (!sampleQuery && !dryRun && body.sample === true) {
+        return Response.json(
+          { error: "Use ?sample=true query parameter for free sample previews instead of sample=true on paid REST calls" },
+          { status: 400 },
+        );
       }
       const effectiveBody = sampleQuery ? { ...body, sample: true } : body;
       validatePaidToolArgs(apiTool, effectiveBody);
@@ -665,7 +927,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     }
 
     // 4. Verify payment with facilitator when paid
-    let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+    let settle: (() => Promise<SettleResult>) | null = null;
     if (!sampleQuery && !dryRun) {
       const v = await verifyPayment(env, request.headers, reqSpec, fetcher);
       if (!v.ok) return paymentRequiredResponse(reqSpec, v.error);
@@ -675,11 +937,16 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     // 5. Execute tool; never settle on runtime lookup error
     let out: unknown;
     try {
-      out = await runPaidTool(apiTool, sampleQuery ? { ...body, sample: true } : body, fetcher);
+      out = await runPaidTool(
+        apiTool,
+        sampleQuery ? { ...body, sample: true } : body,
+        fetcher,
+        { customRpcUrl: env.SOLANA_RPC_URL },
+      );
     } catch (err) {
       return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
     }
-    return attachSettlement(Response.json(out), settle);
+    return attachSettlement(Response.json(out), settle, reqSpec);
   }
 
   if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
@@ -697,10 +964,12 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     );
   }
 
-  let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+  let settle: (() => Promise<SettleResult>) | null = null;
+  let mcpReqSpec: PaymentRequirements | null = null;
   const tool = paidToolOf(parsed);
   if (tool && !isFreeDryRun(env)) {
     const reqSpec = buildRequirements(env, PRICES[tool], request.url, `${SERVICE_NAME} tool ${tool}`);
+    mcpReqSpec = reqSpec;
 
     // 1. Unpaid MCP paid-tool call (single or batch) -> 402 before validation
     if (!hasPaymentHeader(request.headers)) {
@@ -745,7 +1014,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     settle = v.settle;
   }
 
-  const server = buildServer(fetcher);
+  const server = buildServer(fetcher, { customRpcUrl: env.SOLANA_RPC_URL });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -755,7 +1024,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   if (settle && !(await shouldSettleMcpResponse(res))) {
     return res;
   }
-  return attachSettlement(res, settle);
+  return attachSettlement(res, settle, mcpReqSpec);
 }
 
 export default {

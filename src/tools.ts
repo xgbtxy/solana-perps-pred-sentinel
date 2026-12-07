@@ -7,25 +7,36 @@ import {
   auditPredictionDepth,
   buildMarketCompareMatrix,
   buildPerpsFundingRadar,
+  buildPerpsPreTradeRiskGuard,
   computeCrossMarketDivergence,
   type ResolvedCompareCandidate,
 } from "./core/analytics.js";
+import {
+  fetchSolanaOnchainHealth,
+} from "./core/onchain.js";
 import { fetchSolanaPerps, resolvePerpMarket, validateMarketQuery } from "./core/perps.js";
 import {
   fetchPredictionCatalog,
   hydratePredictionOrderbook,
   matchPredictionMarket,
 } from "./core/prediction.js";
-import { SOLANA_MAINNET, SOLANA_USDC_MINT, type DataSourceMode } from "./core/types.js";
+import {
+  SOLANA_MAINNET,
+  SOLANA_USDC_MINT,
+  type DataSourceMode,
+  type PerpTradeSide,
+} from "./core/types.js";
 
 export const SERVICE_NAME = "solana-perps-pred-sentinel";
-export const SERVICE_VERSION = "0.1.0";
+export const SERVICE_VERSION = "0.2.0";
 
 export const PRICES = {
   perps_funding_radar: "0.01",
+  perps_pretrade_risk_guard: "0.01",
   prediction_depth_audit: "0.01",
   cross_market_divergence: "0.02",
   market_compare_matrix: "0.02",
+  solana_onchain_perps_health: "0.01",
 } as const;
 
 export type PaidTool = keyof typeof PRICES;
@@ -40,22 +51,36 @@ export const PAID_TOOL_ANNOTATIONS = {
 // Glama A-grade TDQS descriptions: imperative opening verb, zero parentheses, explicit return & error semantics.
 export const TOOL_DESCRIPTIONS: Record<PaidTool, string> = {
   perps_funding_radar:
-    "Scan Solana perpetual markets across Drift Protocol and Jupiter Perps for annualized funding APR, Mark-Oracle basis in bps, open-interest-to-volume crowding, and 0-100 squeeze risk scores. Returns JSON with summary counts, ranked perp items, topCarryOpportunities, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Returns an empty items array when no market matches the filter, or errors on out-of-range parameters.",
+    "Scan Solana perpetual markets across Drift Protocol and Jupiter Perps for annualized funding APR, Mark-Oracle basis in bps, open-interest-to-volume crowding, 4-factor pre-trade risk breakdown, and directional SAFE, CAUTION, or BLOCK verdicts. Returns JSON with summary counts, ranked perp items, topCarryOpportunities, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Returns an empty items array when no market matches the filter, or errors on out-of-range parameters.",
+  perps_pretrade_risk_guard:
+    "Audit pre-trade Solana perpetual leverage risk with annualized funding skew, 0-100 composite risk score, SAFE, CAUTION, or BLOCK verdict, recommended max leverage cap, net liquidation safety margin, Solana Mainnet-Beta L1 JLP and Drift on-chain gate, and prediction-market event-risk cross-checks. Returns JSON with market analytics, guard verdict, liquidationMargin, carryImpact, solanaL1Gate, eventRiskContext, safer peer alternatives, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Errors on invalid symbol, out-of-range leverage or notional_usd, or unmatched perpetual contract.",
   prediction_depth_audit:
     "Audit a Polymarket CLOB or Kalshi prediction market orderbook for real executable liquidity depth, bid-ask spread in bps, 100/1000/5000 USD exit and entry VWAP slippage tiers, paper-vs-real liquidity ratio, and near-convergence resolution lag risk. Returns JSON with pricing, liquidity, slippage tiers, resolutionLag diagnostics, 0-100 risk score, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Errors on missing, malformed, or unmatched market_query.",
   cross_market_divergence:
-    "Compute cross-market sentiment divergence between Solana perpetuals funding and basis positioning for SOL, BTC, or ETH and implied event probabilities on Polymarket or Kalshi prediction markets. Returns JSON with perpsLeg metrics, predictionLeg real orderbook metrics, divergenceIndex, perps_vs_prediction_signal regime, non-directional observationScenario, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Errors on unsupported asset or malformed market_query.",
+    "Compute cross-market sentiment divergence between Solana perpetuals funding and basis positioning for SOL, BTC, or ETH and implied event probabilities on Polymarket or Kalshi prediction markets with optional LONG or SHORT pre-trade risk verdicts. Returns JSON with perpsLeg metrics, predictionLeg real orderbook metrics, divergenceIndex, perps_vs_prediction_signal regime, preTradeVerdict, non-directional observationScenario, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Errors on unsupported asset, invalid side, or malformed market_query.",
   market_compare_matrix:
     "Compare 2 to 5 distinct Solana perpetual symbols or prediction market slugs side by side across verified liquidity depth, spread or basis friction, 1000 USD slippage, max safe clip size, and composite risk. Returns JSON with ranked candidates, noSafePick safety guardrail, recommendedPick, highestRiskWarning, SHA-256 comparisonDigest, and unsigned Solana Memo v2 attestation. Errors if fewer than 2 or more than 5 distinct valid targets are provided.",
+  solana_onchain_perps_health:
+    "Verify live Solana Mainnet-Beta L1 on-chain perpetuals infrastructure health via direct JSON-RPC slot and epoch telemetry, Anchor binary decoding of the Jupiter JLP Pool AUM and 6 Custody accounts with SPL Token vault balances, and executable verification of Jupiter Perps and Drift Protocol V2 programs. Returns JSON with l1Status, fail-closed preTradeGate verdict, rpc failover diagnostics, decoded jlpPool and custodies, program verification records, SHA-256 decisionDigest, and unsigned Solana Memo v2 attestation. Emits explicit failClosed degradation markers if all RPC endpoints are unreachable, or errors on malformed arguments.",
 };
 
 export const isPaidTool = (n: unknown): n is PaidTool => typeof n === "string" && n in PRICES;
 
 const ALLOWED_KEYS_BY_TOOL: Record<PaidTool, ReadonlySet<string>> = {
-  perps_funding_radar: new Set(["symbol", "min_abs_funding_apr", "limit", "demo", "sample"]),
+  perps_funding_radar: new Set(["symbol", "min_abs_funding_apr", "limit", "side", "demo", "sample"]),
+  perps_pretrade_risk_guard: new Set([
+    "symbol",
+    "side",
+    "leverage",
+    "notional_usd",
+    "include_onchain",
+    "demo",
+    "sample",
+  ]),
   prediction_depth_audit: new Set(["market_query", "demo", "sample"]),
-  cross_market_divergence: new Set(["asset", "market_query", "demo", "sample"]),
+  cross_market_divergence: new Set(["asset", "market_query", "side", "demo", "sample"]),
   market_compare_matrix: new Set(["targets", "demo", "sample"]),
+  solana_onchain_perps_health: new Set(["include_custodies", "demo", "sample"]),
 };
 
 /**
@@ -88,7 +113,11 @@ export function validatePaidToolArgs(tool: PaidTool, rawArgs: unknown): Record<s
   if (tool === "perps_funding_radar") {
     if (args.symbol !== undefined) {
       if (typeof args.symbol !== "string") throw new Error("symbol must be a string");
-      if (args.symbol.trim().length > 0) validateMarketQuery(args.symbol, "symbol");
+      const trimmedSym = args.symbol.trim();
+      if (!trimmedSym || trimmedSym.length > 32) {
+        throw new Error("symbol must be a non-empty string up to 32 characters");
+      }
+      validateMarketQuery(trimmedSym, "symbol");
     }
     if (args.min_abs_funding_apr !== undefined) {
       if (
@@ -110,6 +139,51 @@ export function validatePaidToolArgs(tool: PaidTool, rawArgs: unknown): Record<s
         throw new Error("limit must be an integer between 1 and 50");
       }
     }
+    if (args.side !== undefined) {
+      if (args.side !== "LONG" && args.side !== "SHORT") {
+        throw new Error("side must be either LONG or SHORT");
+      }
+    }
+    return args;
+  }
+
+  if (tool === "perps_pretrade_risk_guard") {
+    if (args.symbol !== undefined) {
+      if (typeof args.symbol !== "string") throw new Error("symbol must be a string");
+      const trimmedSym = args.symbol.trim();
+      if (!trimmedSym || trimmedSym.length > 32) {
+        throw new Error("symbol must be a non-empty string up to 32 characters");
+      }
+      validateMarketQuery(trimmedSym, "symbol");
+    }
+    if (args.side !== undefined) {
+      if (args.side !== "LONG" && args.side !== "SHORT") {
+        throw new Error("side must be either LONG or SHORT");
+      }
+    }
+    if (args.leverage !== undefined) {
+      if (
+        typeof args.leverage !== "number" ||
+        !Number.isFinite(args.leverage) ||
+        args.leverage < 1 ||
+        args.leverage > 50
+      ) {
+        throw new Error("leverage must be a finite number between 1 and 50");
+      }
+    }
+    if (args.notional_usd !== undefined) {
+      if (
+        typeof args.notional_usd !== "number" ||
+        !Number.isFinite(args.notional_usd) ||
+        args.notional_usd < 10 ||
+        args.notional_usd > 10_000_000
+      ) {
+        throw new Error("notional_usd must be a finite number between 10 and 10000000");
+      }
+    }
+    if (args.include_onchain !== undefined && typeof args.include_onchain !== "boolean") {
+      throw new Error("include_onchain must be a boolean");
+    }
     return args;
   }
 
@@ -129,17 +203,27 @@ export function validatePaidToolArgs(tool: PaidTool, rawArgs: unknown): Record<s
 
   if (tool === "cross_market_divergence") {
     if (args.asset !== undefined) {
-      if (typeof args.asset !== "string" || !["SOL", "BTC", "ETH"].includes(args.asset.toUpperCase())) {
+      if (args.asset !== "SOL" && args.asset !== "BTC" && args.asset !== "ETH") {
         throw new Error("asset must be one of SOL, BTC, or ETH");
       }
     }
     if (args.market_query !== undefined) {
-      if (typeof args.market_query !== "string") {
-        throw new Error("market_query must be a string");
+      if (typeof args.market_query !== "string" || !args.market_query.trim()) {
+        throw new Error("market_query must be a non-empty string");
       }
-      if (args.market_query.trim()) {
-        validateMarketQuery(args.market_query, "market_query");
+      validateMarketQuery(args.market_query, "market_query");
+    }
+    if (args.side !== undefined) {
+      if (args.side !== "LONG" && args.side !== "SHORT") {
+        throw new Error("side must be either LONG or SHORT");
       }
+    }
+    return args;
+  }
+
+  if (tool === "solana_onchain_perps_health") {
+    if (args.include_custodies !== undefined && typeof args.include_custodies !== "boolean") {
+      throw new Error("include_custodies must be a boolean");
     }
     return args;
   }
@@ -168,9 +252,10 @@ export function validatePaidToolArgs(tool: PaidTool, rawArgs: unknown): Record<s
   return args;
 }
 
-function mergeDataSource(demo: boolean, a: DataSourceMode, b?: DataSourceMode): DataSourceMode {
+function mergeDataSource(demo: boolean, ...sources: Array<DataSourceMode | undefined>): DataSourceMode {
   if (demo) return "fixture_demo";
-  if (a === "live" && (!b || b === "live")) return "live";
+  const present = sources.filter((s): s is DataSourceMode => s !== undefined);
+  if (present.length > 0 && present.every((s) => s === "live")) return "live";
   return "fixture_fallback";
 }
 
@@ -178,10 +263,24 @@ export async function runPaidTool(
   tool: PaidTool,
   rawArgs: Record<string, unknown>,
   fetcher: typeof fetch = fetch,
+  opts: { customRpcUrl?: string } = {},
 ): Promise<unknown> {
   const args = validatePaidToolArgs(tool, rawArgs);
   const isSample = args.sample === true;
   const demo = isSample || args.demo === true;
+  const parsedSide: PerpTradeSide | null =
+    args.side === "LONG" || args.side === "SHORT" ? args.side : null;
+
+  if (tool === "solana_onchain_perps_health") {
+    return fetchSolanaOnchainHealth(
+      {
+        demo,
+        includeCustodies: args.include_custodies !== false,
+        customRpcUrl: opts.customRpcUrl,
+      },
+      fetcher,
+    );
+  }
 
   if (tool === "perps_funding_radar") {
     const perpsRes = await fetchSolanaPerps({ demo }, fetcher);
@@ -192,17 +291,63 @@ export async function runPaidTool(
       symbolFilter,
       minAbsFundingApr,
       limit,
+      side: parsedSide,
+    });
+  }
+
+  if (tool === "perps_pretrade_risk_guard") {
+    const hasExplicitSymbol = typeof args.symbol === "string" && args.symbol.trim().length > 0;
+    const rawSymbol = hasExplicitSymbol ? (args.symbol as string).trim() : "SOL-PERP";
+    const leverage = typeof args.leverage === "number" ? args.leverage : 3;
+    const notionalUsd = typeof args.notional_usd === "number" ? args.notional_usd : 5_000;
+    const includeOnchain = args.include_onchain !== false;
+
+    const [perpsRes, predCatalog, onchainHealth] = await Promise.all([
+      fetchSolanaPerps({ demo }, fetcher),
+      fetchPredictionCatalog({ demo }, fetcher),
+      includeOnchain
+        ? fetchSolanaOnchainHealth(
+            { demo, includeCustodies: false, customRpcUrl: opts.customRpcUrl },
+            fetcher,
+          )
+        : Promise.resolve(null),
+    ]);
+
+    let target = resolvePerpMarket(rawSymbol, perpsRes.markets);
+    if (!target && !hasExplicitSymbol) {
+      target = perpsRes.markets[0] ?? null;
+    }
+    if (!target) {
+      throw new Error(
+        `Solana perpetual market "${rawSymbol}" not found in active Drift or Jupiter feed; try SOL-PERP, BTC-PERP, ETH-PERP, or WIF-PERP`,
+      );
+    }
+
+    const effectiveSource = mergeDataSource(
+      demo,
+      perpsRes.dataSource,
+      predCatalog.dataSource,
+      onchainHealth?.dataSource,
+    );
+
+    return buildPerpsPreTradeRiskGuard({
+      target,
+      peers: perpsRes.markets,
+      predictions: predCatalog.markets,
+      onchainHealth,
+      dataSource: effectiveSource,
+      side: parsedSide,
+      leverage,
+      notionalUsd,
     });
   }
 
   if (tool === "prediction_depth_audit") {
-    const rawQuery =
-      typeof args.market_query === "string" && args.market_query.trim()
-        ? args.market_query.trim()
-        : "sol-above-80-dec";
+    const hasExplicitQuery = typeof args.market_query === "string" && args.market_query.trim().length > 0;
+    const rawQuery = hasExplicitQuery ? (args.market_query as string).trim() : "sol-above-80-dec";
     const catalog = await fetchPredictionCatalog({ demo }, fetcher);
     let matched = matchPredictionMarket(rawQuery, catalog.markets);
-    if (!matched && isSample) {
+    if (!matched && !hasExplicitQuery && isSample) {
       matched = catalog.markets[0] ?? null;
     }
     if (!matched) {
@@ -216,8 +361,8 @@ export async function runPaidTool(
 
   if (tool === "cross_market_divergence") {
     const asset = (
-      typeof args.asset === "string" && args.asset.trim()
-        ? args.asset.trim().toUpperCase()
+      args.asset === "SOL" || args.asset === "BTC" || args.asset === "ETH"
+        ? args.asset
         : "SOL"
     ) as "SOL" | "BTC" | "ETH";
 
@@ -229,7 +374,7 @@ export async function runPaidTool(
     const perp =
       resolvePerpMarket(`${asset}-PERP`, perpsRes.markets) ??
       perpsRes.markets.find((m) => m.baseAsset === asset) ??
-      perpsRes.markets[0];
+      null;
 
     if (!perp) {
       throw new Error(`Solana perpetual market for ${asset} unavailable`);
@@ -256,7 +401,7 @@ export async function runPaidTool(
         predCatalog.markets[0] ??
         null);
 
-    if (!pred && isSample) {
+    if (!pred && !explicitPredQuery && isSample) {
       pred = predCatalog.markets[0] ?? null;
     }
     if (!pred) {
@@ -267,11 +412,12 @@ export async function runPaidTool(
 
     const hydrated = await hydratePredictionOrderbook(pred, { demo }, fetcher);
     const effectiveSource = mergeDataSource(demo, perpsRes.dataSource, predCatalog.dataSource);
-    return computeCrossMarketDivergence(perp, hydrated.market, effectiveSource);
+    return computeCrossMarketDivergence(perp, hydrated.market, effectiveSource, undefined, parsedSide);
   }
 
   // market_compare_matrix
-  const rawTargets = Array.isArray(args.targets)
+  const hasExplicitTargets = Array.isArray(args.targets);
+  const rawTargets = hasExplicitTargets
     ? (args.targets as string[])
     : ["SOL-PERP", "BTC-PERP", "sol-above-80-dec", "thin-meme-pred-trap"];
 
@@ -307,7 +453,7 @@ export async function runPaidTool(
       continue;
     }
 
-    if (isSample && perpsRes.markets[0]) {
+    if (!hasExplicitTargets && isSample && perpsRes.markets[0]) {
       resolved.push({ kind: "PERP", perp: perpsRes.markets[0] });
       continue;
     }
@@ -325,7 +471,10 @@ const textResult = (obj: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(obj, null, 2) }],
 });
 
-export function buildServer(fetcher: typeof fetch = fetch): McpServer {
+export function buildServer(
+  fetcher: typeof fetch = fetch,
+  opts: { customRpcUrl?: string } = {},
+): McpServer {
   const s = new McpServer({ name: SERVICE_NAME, version: SERVICE_VERSION });
 
   const sample = z
@@ -339,6 +488,12 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
     .optional()
     .describe(
       "Set true to evaluate against the built-in deterministic Solana perps and prediction markets fixture dataset.",
+    );
+  const side = z
+    .enum(["LONG", "SHORT"])
+    .optional()
+    .describe(
+      "Optional directional exposure side LONG or SHORT for read-only pre-trade risk factor decomposition and SAFE, CAUTION, or BLOCK verdict.",
     );
 
   s.registerTool(
@@ -366,12 +521,50 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
           .max(50)
           .optional()
           .describe("Maximum number of perpetual markets to return from 1 to 50. Defaults to 20."),
+        side,
         demo,
         sample,
       }),
       annotations: PAID_TOOL_ANNOTATIONS,
     },
-    async (args) => textResult(await runPaidTool("perps_funding_radar", args, fetcher)),
+    async (args) => textResult(await runPaidTool("perps_funding_radar", args, fetcher, opts)),
+  );
+
+  s.registerTool(
+    "perps_pretrade_risk_guard",
+    {
+      title: "Solana Perpetuals Pre-Trade Leverage & Liquidation Risk Guard",
+      description: `${TOOL_DESCRIPTIONS.perps_pretrade_risk_guard} Priced at $${PRICES.perps_pretrade_risk_guard} Solana USDC via x402 v2, or free when sample is true.`,
+      inputSchema: z.strictObject({
+        symbol: z
+          .string()
+          .min(1)
+          .max(32)
+          .optional()
+          .describe("Solana perpetual ticker or base asset such as SOL-PERP, BTC-PERP, ETH-PERP, or WIF-PERP. Defaults to SOL-PERP."),
+        side,
+        leverage: z
+          .number()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Requested position leverage multiplier from 1 to 50 for liquidation safety margin stress testing. Defaults to 3."),
+        notional_usd: z
+          .number()
+          .min(10)
+          .max(10_000_000)
+          .optional()
+          .describe("Target position notional size in USD from 10 to 10000000 for daily funding drag and OI share diagnostics. Defaults to 5000."),
+        include_onchain: z
+          .boolean()
+          .optional()
+          .describe("Set true or omit to enforce live Solana Mainnet-Beta L1 JLP and Drift on-chain pre-trade gating, or false to skip RPC check."),
+        demo,
+        sample,
+      }),
+      annotations: PAID_TOOL_ANNOTATIONS,
+    },
+    async (args) => textResult(await runPaidTool("perps_pretrade_risk_guard", args, fetcher, opts)),
   );
 
   s.registerTool(
@@ -393,7 +586,7 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
       }),
       annotations: PAID_TOOL_ANNOTATIONS,
     },
-    async (args) => textResult(await runPaidTool("prediction_depth_audit", args, fetcher)),
+    async (args) => textResult(await runPaidTool("prediction_depth_audit", args, fetcher, opts)),
   );
 
   s.registerTool(
@@ -414,12 +607,13 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
           .describe(
             "Optional specific Polymarket or Kalshi slug to pair against the perpetual market; auto-selects top matching asset contract when omitted.",
           ),
+        side,
         demo,
         sample,
       }),
       annotations: PAID_TOOL_ANNOTATIONS,
     },
-    async (args) => textResult(await runPaidTool("cross_market_divergence", args, fetcher)),
+    async (args) => textResult(await runPaidTool("cross_market_divergence", args, fetcher, opts)),
   );
 
   s.registerTool(
@@ -441,7 +635,27 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
       }),
       annotations: PAID_TOOL_ANNOTATIONS,
     },
-    async (args) => textResult(await runPaidTool("market_compare_matrix", args, fetcher)),
+    async (args) => textResult(await runPaidTool("market_compare_matrix", args, fetcher, opts)),
+  );
+
+  s.registerTool(
+    "solana_onchain_perps_health",
+    {
+      title: "Solana Mainnet-Beta L1 JLP Pool & Perps Program Health Verifier",
+      description: `${TOOL_DESCRIPTIONS.solana_onchain_perps_health} Priced at $${PRICES.solana_onchain_perps_health} Solana USDC via x402 v2, or free when sample is true.`,
+      inputSchema: z.strictObject({
+        include_custodies: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set true or omit to include all 6 decoded Jupiter JLP Custody accounts and SPL Token vault balances, or set false for pool summary only.",
+          ),
+        demo,
+        sample,
+      }),
+      annotations: PAID_TOOL_ANNOTATIONS,
+    },
+    async (args) => textResult(await runPaidTool("solana_onchain_perps_health", args, fetcher, opts)),
   );
 
   s.registerTool(
