@@ -8,6 +8,12 @@ Autonomous, **100% read-only Solana perpetuals funding/basis arbitrage radar & p
 
 > **Zero-Key Non-Custodial Architecture:** Holds **zero private keys**, executes **zero trades**, and provides **no custody**. Every analytical output includes a deterministic **SHA-256 `decisionDigest`** and an **unsigned Solana Memo v2 (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`, `keys: []`)** instruction ready for any trader or keeper wallet to anchor on-chain. Not financial, investment, or event-wagering advice.
 
+## Live Terminal Screenshots & Demo Video
+- **Interactive Demo Video (35s MP4):** [solana-perps-pred-sentinel-demo.mp4](https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.1.0/solana-perps-pred-sentinel-demo.mp4)
+
+![Solana Perps & Prediction Divergence Terminal](./docs/screenshots/divergence-gauge.png)
+![Live Solana Perps Funding & Basis Radar](./docs/screenshots/perps-radar-live.png)
+
 ---
 
 ## Why Fusion of Perpetuals + Prediction Markets Matters
