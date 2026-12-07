@@ -1,0 +1,580 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import pkg from "../package.json";
+import serverManifest from "../server.json";
+import { createFixtureFetch } from "../src/core/fixtures";
+import { clearPerpsCache } from "../src/core/perps";
+import { clearPredictionCache } from "../src/core/prediction";
+import { MEMO_PROGRAM_ID, SOLANA_MAINNET, SOLANA_USDC_MINT } from "../src/core/types";
+import { API_ROUTES, handle, type Env } from "../src/index";
+import { escapeHtml } from "../src/terminal";
+import { PRICES, SERVICE_NAME, SERVICE_VERSION } from "../src/tools";
+
+const HDR = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+const rpc = (method: string, params?: unknown, id = 1) => ({ jsonrpc: "2.0", id, method, params });
+const postMcp = (body: unknown, headers: Record<string, string> = {}) =>
+  new Request("https://spp.test/mcp", { method: "POST", headers: { ...HDR, ...headers }, body: JSON.stringify(body) });
+const callTool = (name: string, args: unknown, id = 1) => rpc("tools/call", { name, arguments: args }, id);
+const payHeader = btoa(JSON.stringify({ x402Version: 2, payload: { solanaTxBase64: "AQAB..." } }));
+const ENV: Env = { PAY_TO: "BZzBzvG71psSKW9GHovEQvdhoF6hRNVJe6yWEyjYP1k3" };
+
+function facilitatorAndUpstream(valid: boolean) {
+  const calls: string[] = [];
+  const upstream = createFixtureFetch();
+  const f = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    if (url.endsWith("/verify")) {
+      return Response.json({ isValid: valid, invalidReason: valid ? undefined : "invalid_solana_signature" });
+    }
+    if (url.endsWith("/settle")) {
+      return Response.json({ success: true, transaction: "5SolanaTxSig111111111111111111111111111111" });
+    }
+    return upstream(input, init);
+  }) as unknown as typeof fetch;
+  return { f, calls };
+}
+
+beforeEach(() => {
+  clearPerpsCache();
+  clearPredictionCache();
+});
+
+describe("HTTP, x402 v2 Solana-USDC, Fail-Closed MCP, Glama A-Grade & Judge Terminal", () => {
+  it("21. keeps package.json, server.json, and SERVICE_VERSION synchronized (v0.1.0, description <= 100c)", () => {
+    expect(pkg.name).toBe("solana-perps-pred-sentinel");
+    expect(pkg.version).toBe("0.1.0");
+    expect(serverManifest.name).toBe("io.github.xgbtxy/solana-perps-pred-sentinel");
+    expect(serverManifest.version).toBe("0.1.0");
+    expect(serverManifest.description.length).toBeLessThanOrEqual(100);
+    expect(SERVICE_NAME).toBe("solana-perps-pred-sentinel");
+    expect(SERVICE_VERSION).toBe("0.1.0");
+  });
+
+  it("22. GET /health returns Solana USDC & Memo v2 metadata; 404/405/400 behave strictly", async () => {
+    const r = await handle(new Request("https://spp.test/health"), ENV);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({
+      name: "solana-perps-pred-sentinel",
+      version: "0.1.0",
+      network: SOLANA_MAINNET,
+      asset: SOLANA_USDC_MINT,
+      memoProgramId: MEMO_PROGRAM_ID,
+      read_only: true,
+      prices_usdc: PRICES,
+    });
+
+    expect((await handle(new Request("https://spp.test/does-not-exist"), ENV)).status).toBe(404);
+    expect((await handle(new Request("https://spp.test/mcp"), ENV)).status).toBe(405);
+    expect((await handle(new Request("https://spp.test/api/perps-funding-radar"), ENV)).status).toBe(405);
+    expect((await handle(new Request("https://spp.test/api/catalog", { method: "POST" }), ENV)).status).toBe(405);
+    expect((await handle(new Request("https://spp.test/mcp", { method: "POST", headers: HDR, body: "{" }), ENV)).status).toBe(400);
+  });
+
+  it("23. GET /favicon.ico serves SVG and GET /llms.txt advertises all 4 tools & Solana USDC", async () => {
+    const fav = await handle(new Request("https://spp.test/favicon.ico"), ENV);
+    expect(fav.status).toBe(200);
+    expect(fav.headers.get("content-type")).toContain("image/svg+xml");
+
+    const llms = await handle(new Request("https://spp.test/llms.txt"), ENV);
+    expect(llms.status).toBe(200);
+    const txt = await llms.text();
+    expect(txt).toContain("solana-perps-pred-sentinel (v0.1.0)");
+    expect(txt).toContain(SOLANA_MAINNET);
+    expect(txt).toContain(SOLANA_USDC_MINT);
+    for (const p of Object.keys(API_ROUTES)) {
+      expect(txt).toContain(p);
+    }
+  });
+
+  it("24. GET /api/catalog?demo=1 returns Solana Perps + Prediction Markets with zero outbound fetches", async () => {
+    const mustNotFetch = (async () => {
+      throw new Error("demo catalog must never make network calls");
+    }) as unknown as typeof fetch;
+
+    const r = await handle(new Request("https://spp.test/api/catalog?demo=1"), ENV, mustNotFetch);
+    expect(r.status).toBe(200);
+    const j = (await r.json()) as {
+      perpsSource: string;
+      predictionsSource: string;
+      perpsCount: number;
+      predictionsCount: number;
+    };
+    expect(j.perpsSource).toBe("fixture_demo");
+    expect(j.predictionsSource).toBe("fixture_demo");
+    expect(j.perpsCount).toBe(6);
+    expect(j.predictionsCount).toBe(5);
+  });
+
+  it("25. GET /.well-known/x402 exposes full dynamic Solana-USDC resources, endpoints, and tools", async () => {
+    const r = await handle(new Request("https://spp.test/.well-known/x402"), ENV);
+    expect(r.status).toBe(200);
+    const m = (await r.json()) as {
+      x402Version: number;
+      network: string;
+      asset: string;
+      payTo: string;
+      memoProgramId: string;
+      resources: string[];
+      endpoints: Record<string, { paid: boolean; priceUsd: string }>;
+      tools: Array<{ name: string; priceUsd: string; priceAtomic: string; endpoint: string }>;
+    };
+    expect(m).toMatchObject({
+      x402Version: 2,
+      network: SOLANA_MAINNET,
+      asset: SOLANA_USDC_MINT,
+      payTo: ENV.PAY_TO,
+      memoProgramId: MEMO_PROGRAM_ID,
+    });
+    expect(m.resources).toEqual([
+      "https://spp.test/api/perps-funding-radar",
+      "https://spp.test/api/prediction-depth-audit",
+      "https://spp.test/api/cross-market-divergence",
+      "https://spp.test/api/market-compare-matrix",
+    ]);
+    expect(m.endpoints["/api/catalog"].paid).toBe(false);
+    expect(m.tools.map((t) => [t.name, t.priceUsd, t.priceAtomic])).toEqual([
+      ["perps_funding_radar", "0.01", "10000"],
+      ["prediction_depth_audit", "0.01", "10000"],
+      ["cross_market_divergence", "0.02", "20000"],
+      ["market_compare_matrix", "0.02", "20000"],
+    ]);
+  });
+
+  it("26. GET /openapi.json is strict OpenAPI 3.1 + x-payment-info and matches actual 200 response keys", async () => {
+    const r = await handle(new Request("https://spp.test/openapi.json"), ENV);
+    expect(r.status).toBe(200);
+    const spec = (await r.json()) as {
+      openapi: string;
+      paths: Record<
+        string,
+        {
+          post: {
+            "x-payment-info": { price: { amount: string; currency: string } };
+            requestBody: { content: { "application/json": { schema: { additionalProperties: boolean } } } };
+            responses: {
+              "200": {
+                content: {
+                  "application/json": { schema: { properties: Record<string, unknown>; required: string[] } };
+                };
+              };
+              "402": unknown;
+            };
+          };
+        }
+      >;
+    };
+    expect(spec.openapi).toBe("3.1.0");
+    expect(spec.paths["/api/perps-funding-radar"].post["x-payment-info"].price.amount).toBe("0.010000");
+    expect(spec.paths["/api/cross-market-divergence"].post["x-payment-info"].price.amount).toBe("0.020000");
+
+    // Verify zero mismatch between OpenAPI 200 response schema keys and actual sample responses!
+    for (const path of Object.keys(API_ROUTES)) {
+      const postOp = spec.paths[path].post;
+      expect(postOp.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
+      expect(postOp.responses["402"]).toBeTruthy();
+
+      const sampleRes = await handle(new Request(`https://spp.test${path}?sample=true`, { method: "POST" }), ENV);
+      const actualBody = (await sampleRes.json()) as Record<string, unknown>;
+      const schemaProps = Object.keys(postOp.responses["200"].content["application/json"].schema.properties).sort();
+      const requiredProps = [...postOp.responses["200"].content["application/json"].schema.required].sort();
+      expect(Object.keys(actualBody).sort(), path).toEqual(schemaProps);
+      expect(requiredProps, path).toEqual(schemaProps);
+    }
+  });
+
+  it("27. enforces 402-before-validation on all 4 unpaid POST /api/* endpoints", async () => {
+    for (const [path, expectedAtomic] of [
+      ["/api/perps-funding-radar", "10000"],
+      ["/api/prediction-depth-audit", "10000"],
+      ["/api/cross-market-divergence", "20000"],
+      ["/api/market-compare-matrix", "20000"],
+    ]) {
+      const r = await handle(new Request(`https://spp.test${path}`, { method: "POST", body: "not-valid-json" }), ENV);
+      expect(r.status, path).toBe(402);
+      const hdr = JSON.parse(atob(r.headers.get("PAYMENT-REQUIRED")!));
+      const body = (await r.json()) as {
+        x402Version: number;
+        accepts: Array<{ amount: string; network: string; asset: string; payTo: string }>;
+      };
+      expect(body).toEqual(hdr);
+      expect(body.x402Version).toBe(2);
+      expect(body.accepts[0]).toMatchObject({
+        amount: expectedAtomic,
+        network: SOLANA_MAINNET,
+        asset: SOLANA_USDC_MINT,
+        payTo: ENV.PAY_TO,
+      });
+    }
+  });
+
+  it("28. serves ?sample=true on all 4 REST endpoints with zero outbound network calls", async () => {
+    const mustNotFetch = (async () => {
+      throw new Error("sample must never make outbound requests");
+    }) as unknown as typeof fetch;
+
+    for (const path of Object.keys(API_ROUTES)) {
+      const r = await handle(new Request(`https://spp.test${path}?sample=true`, { method: "POST" }), ENV, mustNotFetch);
+      expect(r.status, path).toBe(200);
+      const j = (await r.json()) as { attestation: { instruction: { programId: string; keys: unknown[] } } };
+      expect(j.attestation.instruction.programId).toBe(MEMO_PROGRAM_ID);
+      expect(j.attestation.instruction.keys).toEqual([]);
+    }
+  });
+
+  it("29. validates parameters BEFORE calling facilitator /verify on paid REST calls (zero /verify & zero /settle)", async () => {
+    const badCases: Array<[string, string]> = [
+      ["/api/perps-funding-radar", "{broken-json"],
+      ["/api/perps-funding-radar", JSON.stringify([1, 2, 3])],
+      ["/api/perps-funding-radar", JSON.stringify({ unexpected_field: true })],
+      ["/api/perps-funding-radar", JSON.stringify({ limit: 999 })],
+      ["/api/perps-funding-radar", JSON.stringify({ min_abs_funding_apr: -10 })],
+      ["/api/prediction-depth-audit", JSON.stringify({})],
+      ["/api/prediction-depth-audit", JSON.stringify({ market_query: "https://169.254.169.254/latest/meta-data" })],
+      ["/api/cross-market-divergence", JSON.stringify({ asset: "DOGE" })],
+      ["/api/market-compare-matrix", JSON.stringify({ targets: ["SOL-PERP"] })],
+      ["/api/market-compare-matrix", JSON.stringify({ targets: ["SOL-PERP", "sol-perp"] })],
+    ];
+
+    for (const [path, rawBody] of badCases) {
+      const spy = facilitatorAndUpstream(true);
+      const r = await handle(
+        new Request(`https://spp.test${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "PAYMENT-SIGNATURE": payHeader },
+          body: rawBody,
+        }),
+        ENV,
+        spy.f,
+      );
+      expect(r.status, `${path} ${rawBody}`).toBe(400);
+      expect(spy.calls, `${path} must not call /verify or upstream`).toHaveLength(0);
+      expect(r.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    }
+  });
+
+  it("30. verifies and settles valid paid REST calls, and never settles when runtime lookup returns 400", async () => {
+    const { f, calls } = facilitatorAndUpstream(true);
+    const ok = await handle(
+      new Request("https://spp.test/api/cross-market-divergence", {
+        method: "POST",
+        headers: { "content-type": "application/json", "PAYMENT-SIGNATURE": payHeader },
+        body: JSON.stringify({ asset: "SOL" }),
+      }),
+      ENV,
+      f,
+    );
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(atob(ok.headers.get("PAYMENT-RESPONSE")!)).transaction).toBe(
+      "5SolanaTxSig111111111111111111111111111111",
+    );
+    expect(calls.some((u) => u.endsWith("/verify"))).toBe(true);
+    expect(calls.some((u) => u.endsWith("/settle"))).toBe(true);
+
+    // Valid syntax query that does not exist in live catalog -> 400 after /verify, ZERO /settle!
+    const missAttempt = facilitatorAndUpstream(true);
+    const miss = await handle(
+      new Request("https://spp.test/api/prediction-depth-audit", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-PAYMENT": payHeader },
+        body: JSON.stringify({ market_query: "totally-nonexistent-slug-9999" }),
+      }),
+      ENV,
+      missAttempt.f,
+    );
+    expect(miss.status).toBe(400);
+    expect(missAttempt.calls.some((u) => u.endsWith("/settle"))).toBe(false);
+  });
+
+  it("31. rejects invalid payment signatures, malformed base64 headers, and facilitator outages with 402", async () => {
+    const { f, calls } = facilitatorAndUpstream(false);
+    const r1 = await handle(
+      new Request("https://spp.test/api/perps-funding-radar", {
+        method: "POST",
+        headers: { "X-PAYMENT": payHeader, "content-type": "application/json" },
+        body: JSON.stringify({ symbol: "SOL" }),
+      }),
+      ENV,
+      f,
+    );
+    expect(r1.status).toBe(402);
+    expect(((await r1.json()) as { error: string }).error).toBe("invalid_solana_signature");
+    expect(calls).toHaveLength(1);
+
+    const malformedSpy = facilitatorAndUpstream(true);
+    const r2 = await handle(
+      new Request("https://spp.test/api/perps-funding-radar", {
+        method: "POST",
+        headers: { "X-PAYMENT": "%%%not-base64%%%" },
+      }),
+      ENV,
+      malformedSpy.f,
+    );
+    expect(r2.status).toBe(402);
+    expect(malformedSpy.calls).toHaveLength(0);
+
+    const down = (async () => {
+      throw new Error("facilitator timeout");
+    }) as unknown as typeof fetch;
+    const r3 = await handle(
+      new Request("https://spp.test/api/perps-funding-radar", {
+        method: "POST",
+        headers: { "PAYMENT-SIGNATURE": payHeader },
+      }),
+      ENV,
+      down,
+    );
+    expect(r3.status).toBe(402);
+    expect(((await r3.json()) as { error: string }).error).toBe("facilitator unreachable");
+  });
+
+  it("32. FREE_DRY_RUN=true allows paid endpoints without payment headers", async () => {
+    const r = await handle(
+      new Request("https://spp.test/api/market-compare-matrix", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targets: ["SOL-PERP", "ETH-PERP"], demo: true }),
+      }),
+      { ...ENV, FREE_DRY_RUN: "true" },
+    );
+    expect(r.status).toBe(200);
+    expect(((await r.json()) as { count: number }).count).toBe(2);
+  });
+
+  it("33. MCP JSON-RPC initialize, notifications/initialized, tools/list, and sample_tools work cleanly", async () => {
+    const init = await handle(
+      postMcp(rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } })),
+      ENV,
+    );
+    expect(init.status).toBe(200);
+    expect(((await init.json()) as { result: { serverInfo: { name: string } } }).result.serverInfo.name).toBe(
+      "solana-perps-pred-sentinel",
+    );
+
+    const notif = await handle(postMcp({ jsonrpc: "2.0", method: "notifications/initialized" }), ENV);
+    expect(notif.status).toBe(202);
+
+    const free = await handle(postMcp(callTool("sample_tools", {})), ENV);
+    expect(free.status).toBe(200);
+  });
+
+  it("34. passes Glama A-grade TDQS checks: imperative verbs, zero parentheses, annotations & strict inputSchema", async () => {
+    const list = await handle(postMcp(rpc("tools/list", {}, 2)), ENV);
+    const listJson = (await list.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          title?: string;
+          description?: string;
+          inputSchema?: {
+            additionalProperties?: boolean;
+            properties?: Record<string, { description?: string }>;
+          };
+          annotations?: Record<string, boolean>;
+        }>;
+      };
+    };
+    expect(listJson.result.tools.map((t) => t.name).sort()).toEqual([
+      "cross_market_divergence",
+      "market_compare_matrix",
+      "perps_funding_radar",
+      "prediction_depth_audit",
+      "sample_tools",
+    ]);
+
+    for (const t of listJson.result.tools) {
+      expect(t.title, t.name).toBeTruthy();
+      expect(t.description, t.name).toMatch(/^(Scan|Audit|Compute|Compare|List)\b/);
+      expect(t.description, t.name).not.toMatch(/[()]/);
+      expect(t.inputSchema?.additionalProperties, t.name).toBe(false);
+
+      for (const [propName, propSchema] of Object.entries(t.inputSchema?.properties ?? {})) {
+        expect(propSchema.description, `${t.name}.${propName}`).toBeTruthy();
+        expect(propSchema.description, `${t.name}.${propName}`).not.toMatch(/[()]/);
+      }
+
+      if (t.name !== "sample_tools") {
+        expect(t.annotations, t.name).toEqual({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        });
+      }
+    }
+  });
+
+  it("35. enforces HTTP 402 on unpaid single and mixed-batch MCP tools/call", async () => {
+    const u1 = await handle(postMcp(callTool("perps_funding_radar", { symbol: "SOL" })), ENV);
+    expect(u1.status).toBe(402);
+    expect(((await u1.json()) as { accepts: Array<{ amount: string }> }).accepts[0].amount).toBe("10000");
+
+    const u2 = await handle(postMcp(callTool("cross_market_divergence", { asset: "SOL" })), ENV);
+    expect(u2.status).toBe(402);
+    expect(((await u2.json()) as { accepts: Array<{ amount: string }> }).accepts[0].amount).toBe("20000");
+
+    const uBatch = await handle(postMcp([callTool("sample_tools", {}, 1), callTool("perps_funding_radar", {}, 2)]), ENV);
+    expect(uBatch.status).toBe(402);
+  });
+
+  it("36. serves sample: true across all 4 paid MCP tools with zero outbound fetches", async () => {
+    const mustNotFetch = (async () => {
+      throw new Error("MCP sample must not fetch");
+    }) as unknown as typeof fetch;
+
+    for (const tool of Object.keys(PRICES)) {
+      const r = await handle(postMcp(callTool(tool, { sample: true })), ENV, mustNotFetch);
+      expect(r.status, tool).toBe(200);
+    }
+  });
+
+  it("37. verifies and settles paid single MCP tools/call end-to-end with PAYMENT-RESPONSE", async () => {
+    const { f, calls } = facilitatorAndUpstream(true);
+    const res = await handle(
+      postMcp(callTool("cross_market_divergence", { asset: "BTC" }), { "PAYMENT-SIGNATURE": payHeader }),
+      ENV,
+      f,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("PAYMENT-RESPONSE")).toBeTruthy();
+    expect(calls.some((u) => u.endsWith("/verify"))).toBe(true);
+    expect(calls.some((u) => u.endsWith("/settle"))).toBe(true);
+
+    const payload = (await res.json()) as { result: { content: Array<{ text: string }> } };
+    const report = JSON.parse(payload.result.content[0].text) as {
+      divergence: { perps_vs_prediction_signal: string };
+    };
+    expect(report.divergence.perps_vs_prediction_signal).toBe("PERPS_PANIC_SHORT_VS_PREDICTION_RESILIENT");
+  });
+
+  it("38. validates paid MCP arguments BEFORE /verify and blocks SSRF / extra keys with zero /verify & zero /settle", async () => {
+    for (const badArgs of [
+      { market_query: "https://169.254.169.254/latest/meta-data" },
+      { extra_unknown: 123, market_query: "sol-above-80-dec" },
+      {},
+    ]) {
+      const spy = facilitatorAndUpstream(true);
+      const r = await handle(
+        postMcp(callTool("prediction_depth_audit", badArgs), { "PAYMENT-SIGNATURE": payHeader }),
+        ENV,
+        spy.f,
+      );
+      expect(r.status).toBe(400);
+      expect(r.headers.get("PAYMENT-RESPONSE")).toBeNull();
+      expect(spy.calls).toHaveLength(0);
+    }
+  });
+
+  it("39. blocks paid /mcp JSON-RPC batch bypass with 400 -32600 and zero /verify & zero /settle", async () => {
+    const attempt1 = facilitatorAndUpstream(true);
+    const res1 = await handle(
+      postMcp(
+        [callTool("perps_funding_radar", { symbol: "SOL" }, 1), rpc("bogus/method", {}, 2)],
+        { "PAYMENT-SIGNATURE": payHeader },
+      ),
+      ENV,
+      attempt1.f,
+    );
+    expect(res1.status).toBe(400);
+    expect(res1.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    expect(((await res1.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    expect(attempt1.calls).toHaveLength(0);
+
+    const attempt2 = facilitatorAndUpstream(true);
+    const res2 = await handle(
+      postMcp(
+        [
+          callTool("perps_funding_radar", { symbol: "SOL" }, 1),
+          callTool("cross_market_divergence", { asset: "SOL" }, 2),
+        ],
+        { "PAYMENT-SIGNATURE": payHeader },
+      ),
+      ENV,
+      attempt2.f,
+    );
+    expect(res2.status).toBe(400);
+    expect(attempt2.calls).toHaveLength(0);
+  });
+
+  it("40. never charges or verifies id-less 202 JSON-RPC notifications on /mcp", async () => {
+    const spy = facilitatorAndUpstream(true);
+    const paidNotif = await handle(
+      postMcp(
+        {
+          jsonrpc: "2.0",
+          method: "tools/call",
+          params: { name: "cross_market_divergence", arguments: { asset: "SOL" } },
+        },
+        { "PAYMENT-SIGNATURE": payHeader },
+      ),
+      ENV,
+      spy.f,
+    );
+    expect(paidNotif.status).toBe(202);
+    expect(paidNotif.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    expect(spy.calls).toHaveLength(0);
+
+    const unpaidNotif = await handle(
+      postMcp({
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "perps_funding_radar", arguments: {} },
+      }),
+      ENV,
+      spy.f,
+    );
+    expect(unpaidNotif.status).toBe(202);
+    expect(spy.calls).toHaveLength(0);
+  });
+
+  it("41. OPTIONS preflight and all responses expose required x402 & MCP CORS headers", async () => {
+    for (const p of ["/", "/health", "/api/catalog", "/.well-known/x402", "/openapi.json", "/mcp"]) {
+      const opt = await handle(new Request(`https://spp.test${p}`, { method: "OPTIONS" }), ENV);
+      expect(opt.status, p).toBe(204);
+      expect(opt.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(opt.headers.get("Access-Control-Expose-Headers")).toContain("PAYMENT-REQUIRED");
+      expect(opt.headers.get("Access-Control-Expose-Headers")).toContain("PAYMENT-RESPONSE");
+    }
+  });
+
+  it("42. GET / negotiates zero-CDN dark Interactive Judge Terminal, compiles JS cleanly, escapes XSS & links Glama", async () => {
+    for (const accept of [undefined, "*/*", "application/json", "application/json, text/html;q=0.7", "text/html;q=0"]) {
+      const headers: Record<string, string> = accept ? { accept } : {};
+      const r = await handle(new Request("https://spp.test/", { headers }), ENV);
+      expect(r.headers.get("content-type"), String(accept)).toContain("application/json");
+      expect(r.headers.get("vary")).toContain("Accept");
+    }
+
+    const htmlRes = await handle(
+      new Request("https://spp.test/", {
+        headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+      }),
+      ENV,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toContain("text/html");
+    const html = await htmlRes.text();
+
+    expect(html).toContain("Solana Perps &amp; Prediction Sentinel Terminal");
+    expect(html).toContain("perps_funding_radar");
+    expect(html).toContain("prediction_depth_audit");
+    expect(html).toContain("cross_market_divergence");
+    expect(html).toContain("market_compare_matrix");
+    expect(html).toContain("Copy Memo v2");
+    expect(html).toContain(
+      '<a href="https://glama.ai/mcp/connectors/io.github.xgbtxy/solana-perps-pred-sentinel" target="_blank" rel="noopener">Glama MCP Connector</a>',
+    );
+    expect(html).not.toMatch(/<script[^>]+src=/i);
+    expect(html).not.toMatch(/<link[^>]+href=["']https?:/i);
+
+    expect(escapeHtml("XSS'\"<>&")).toBe("XSS&#39;&quot;&lt;&gt;&amp;");
+
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+    expect(scriptMatch![1]).toContain('.replace(/\'/g, "&#39;")');
+    expect(() => new Function(scriptMatch![1])).not.toThrow();
+
+    const escLine = scriptMatch![1].match(/const esc = [^\n]+/)?.[0];
+    const escFn = new Function(`${escLine}; return esc;`)() as (s: unknown) => string;
+    expect(escFn("BAD' onclick='alert(1)\"<>&")).toBe("BAD&#39; onclick=&#39;alert(1)&quot;&lt;&gt;&amp;");
+  });
+});
