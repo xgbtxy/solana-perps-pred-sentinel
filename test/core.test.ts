@@ -21,6 +21,7 @@ import {
 import { buildMemoAttestation, canonicalJson, sha256Hex } from "../src/core/memo";
 import {
   clearOnchainCache,
+  DEFAULT_SOLANA_RPC_ENDPOINTS,
   decodeBase58,
   decodeCustodyAccount,
   decodeJlpPoolAccount,
@@ -30,7 +31,11 @@ import {
   encodeJlpPoolAccountBase64,
   encodeSplTokenVaultBase64,
   fetchSolanaOnchainHealth,
+  MAX_ACCOUNTS_PER_RPC_CALL,
+  ONCHAIN_CACHE_TTL_MS,
   redactRpcEndpoint,
+  RPC_CALL_TIMEOUT_MS,
+  RPC_TOTAL_DEADLINE_MS,
 } from "../src/core/onchain";
 import {
   clearPerpsCache,
@@ -835,5 +840,211 @@ describe("Core Quantitative Math, Microstructure, Fallbacks & Solana Memo v2", (
     expect(l1Blocked.guard.recommendedMaxLeverage).toBe(1);
     expect(l1Blocked.guard.flags).toContain("SOLANA_L1_GATE_BLOCK");
     expect(l1Blocked.guard.effectiveRiskScore).toBeGreaterThanOrEqual(80);
+  });
+
+  it("26. cascades across 4 public RPC nodes (timeout + 403 -> debridge/pocket), applies soft cooldown & enforces deadline fail-closed", async () => {
+    expect(DEFAULT_SOLANA_RPC_ENDPOINTS.length).toBeGreaterThanOrEqual(4);
+    expect(RPC_CALL_TIMEOUT_MS).toBeGreaterThanOrEqual(6_000);
+    expect(RPC_TOTAL_DEADLINE_MS).toBeGreaterThanOrEqual(14_000);
+    expect(ONCHAIN_CACHE_TTL_MS).toBeGreaterThanOrEqual(45_000);
+
+    const baseRpcMock = createFixtureFetch();
+
+    // (a) Primary times out / aborts & official Solana RPC returns HTTP 403 -> fails over to 3rd node (debridge)
+    const cfFailureMode = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes("solana-rpc.publicnode.com")) {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("RPC timeout aborted")), { once: true });
+        });
+      }
+      if (u.includes("api.mainnet-beta.solana.com")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+
+    const thirdNodeRes = await fetchSolanaOnchainHealth(
+      { callTimeoutMs: 60, endpointBudgetMs: 90, totalDeadlineMs: 1_500 },
+      cfFailureMode,
+    );
+    expect(thirdNodeRes.dataSource).toBe("live");
+    expect(thirdNodeRes.l1Status).toBe("HEALTHY");
+    expect(thirdNodeRes.preTradeGate).toBe("SAFE");
+    expect(thirdNodeRes.rpc.fallbackUsed).toBe(true);
+    expect(thirdNodeRes.rpc.activeEndpoint).toBe("https://solana-rpc.debridge.finance");
+    expect(thirdNodeRes.rpc.attemptedCount).toBe(3);
+    expect(thirdNodeRes.rpc.errors).toHaveLength(2);
+
+    // (b) Soft cooldown deprioritizes previously failed nodes on next uncached endpoint-list probe
+    const attemptedHosts: string[] = [];
+    const cooldownSpy = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      attemptedHosts.push(new URL(u).hostname);
+      if (u.includes("api.mainnet-beta.solana.com")) return new Response("Forbidden", { status: 403 });
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+
+    const cooldownRes = await fetchSolanaOnchainHealth(
+      {
+        rpcEndpoints: [
+          "https://api.mainnet-beta.solana.com",
+          "https://solana.api.pocket.network",
+        ],
+      },
+      cooldownSpy,
+    );
+    expect(cooldownRes.l1Status).toBe("HEALTHY");
+    expect(cooldownRes.rpc.activeEndpoint).toBe("https://solana.api.pocket.network");
+    expect(cooldownRes.rpc.fallbackUsed).toBe(true);
+    expect(cooldownRes.rpc.attemptedCount).toBe(1);
+    expect(cooldownRes.rpc.errors).toHaveLength(0);
+    expect(attemptedHosts.every((h) => h === "solana.api.pocket.network")).toBe(true);
+
+    // (c) First 3 nodes fail -> succeeds on 4th node (Pocket Network)
+    clearOnchainCache();
+    const threeDown = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (
+        u.includes("solana-rpc.publicnode.com") ||
+        u.includes("api.mainnet-beta.solana.com") ||
+        u.includes("solana-rpc.debridge.finance")
+      ) {
+        return new Response("upstream degraded", { status: 503 });
+      }
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+
+    const fourthNodeRes = await fetchSolanaOnchainHealth({}, threeDown);
+    expect(fourthNodeRes.dataSource).toBe("live");
+    expect(fourthNodeRes.l1Status).toBe("HEALTHY");
+    expect(fourthNodeRes.preTradeGate).toBe("SAFE");
+    expect(fourthNodeRes.rpc.activeEndpoint).toBe("https://solana.api.pocket.network");
+    expect(fourthNodeRes.rpc.attemptedCount).toBe(4);
+    expect(fourthNodeRes.rpc.errors).toHaveLength(3);
+
+    // (d) Total deadline exceeded across hanging nodes -> strict Fail-Closed BLOCK
+    clearOnchainCache();
+    const allHanging = (async (_input: string | URL | Request, init?: RequestInit) => {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }) as typeof fetch;
+
+    const timedOut = await fetchSolanaOnchainHealth(
+      { callTimeoutMs: 50, endpointBudgetMs: 60, totalDeadlineMs: 110 },
+      allHanging,
+    );
+    expect(timedOut.dataSource).toBe("fixture_fallback");
+    expect(timedOut.l1Status).toBe("DEGRADED_RPC_FALLBACK");
+    expect(timedOut.preTradeGate).toBe("BLOCK");
+    expect(timedOut.failClosed).toBe(true);
+    expect(timedOut.rpc.activeEndpoint).toBeNull();
+  });
+
+  it("27. batches RPC calls in 2 rounds (<=10 accounts/call), supports getSlot fallback & handles rotated SPL vaults", async () => {
+    const baseRpcMock = createFixtureFetch();
+    const recordedMethods: string[] = [];
+    const batchSizes: number[] = [];
+
+    const spyRpc = (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string; params?: unknown[] };
+      if (body.method) recordedMethods.push(body.method);
+      if (body.method === "getMultipleAccounts" && Array.isArray(body.params?.[0])) {
+        batchSizes.push(body.params[0].length);
+      }
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+
+    const healthy = await fetchSolanaOnchainHealth({}, spyRpc);
+    expect(healthy.l1Status).toBe("HEALTHY");
+    // 2 rounds = 4 RPC calls total: getEpochInfo + core(4) + custodies(6) + vaults(6), zero redundant getSlot
+    expect(recordedMethods).toHaveLength(4);
+    expect(recordedMethods).not.toContain("getSlot");
+    expect(batchSizes.every((n) => n <= MAX_ACCOUNTS_PER_RPC_CALL)).toBe(true);
+
+    // Legacy mock omitting absoluteSlot from getEpochInfo transparently falls back to getSlot
+    clearOnchainCache();
+    let sawGetSlot = false;
+    const legacyEpochMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (body.method === "getSlot") sawGetSlot = true;
+      const res = await baseRpcMock(input, init);
+      if (body.method === "getEpochInfo") {
+        const j = (await res.json()) as { id: number; result: Record<string, unknown> };
+        const { absoluteSlot: _drop, ...rest } = j.result;
+        return Response.json({ jsonrpc: "2.0", id: j.id, result: rest });
+      }
+      return res;
+    }) as typeof fetch;
+
+    const legacyRes = await fetchSolanaOnchainHealth({}, legacyEpochMock);
+    expect(sawGetSlot).toBe(true);
+    expect(legacyRes.l1Status).toBe("HEALTHY");
+    expect(legacyRes.chain.slot).toBe(FIXTURE_ONCHAIN_SNAPSHOT.slot);
+
+    // Rotated SPL vault address not in initial map triggers targeted Round 3 fetch and verifies mint + balance
+    clearOnchainCache();
+    const rotatedVaultAddr = "77777777777777777777777777777777777777777777";
+    const solCust = FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies[0];
+    const rotatedCustodyB64 = encodeCustodyAccountBase64({
+      poolAddress: JUPITER_JLP_POOL_ADDRESS,
+      mint: solCust.mint,
+      tokenAccount: rotatedVaultAddr,
+      decimals: solCust.decimals,
+      isStable: solCust.isStable,
+      totalBytes: solCust.accountBytes,
+    });
+    const rotatedVaultB64 = encodeSplTokenVaultBase64({
+      mint: solCust.mint,
+      owner: JUPITER_JLP_POOL_ADDRESS,
+      rawAmount: 987_654_000_000_000n,
+    });
+
+    let fetchedRotatedVault = false;
+    const rotatedVaultMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string; params?: unknown[] };
+      if (reqBody.method === "getMultipleAccounts" && Array.isArray(reqBody.params?.[0])) {
+        const keys = reqBody.params[0] as string[];
+        if (keys.includes(rotatedVaultAddr)) {
+          fetchedRotatedVault = true;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              value: keys.map((k) =>
+                k === rotatedVaultAddr
+                  ? {
+                      data: [rotatedVaultB64, "base64"],
+                      executable: false,
+                      lamports: 2_039_280,
+                      owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    }
+                  : null,
+              ),
+            },
+          });
+        }
+        const res = await baseRpcMock(input, init);
+        const j = (await res.json()) as { id: number; result?: { value?: Array<Record<string, unknown> | null> } };
+        const solIdx = keys.indexOf(solCust.address);
+        if (solIdx >= 0 && j.result?.value?.[solIdx]) {
+          j.result.value[solIdx] = {
+            ...j.result.value[solIdx],
+            data: [rotatedCustodyB64, "base64"],
+          };
+        }
+        return Response.json(j);
+      }
+      return baseRpcMock(input, init);
+    }) as typeof fetch;
+
+    const rotatedRes = await fetchSolanaOnchainHealth({}, rotatedVaultMock);
+    expect(fetchedRotatedVault).toBe(true);
+    expect(rotatedRes.l1Status).toBe("HEALTHY");
+    expect(rotatedRes.preTradeGate).toBe("SAFE");
+    expect(rotatedRes.jlpPool.custodies[0].tokenAccount).toBe(rotatedVaultAddr);
+    expect(rotatedRes.jlpPool.custodies[0].vaultMintVerified).toBe(true);
+    expect(rotatedRes.jlpPool.custodies[0].vaultTokenBalance).toBe(987_654);
   });
 });

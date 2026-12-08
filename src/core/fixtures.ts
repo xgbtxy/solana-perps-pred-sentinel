@@ -4,6 +4,7 @@
 
 import {
   bytesToBase64,
+  DEFAULT_SOLANA_RPC_ENDPOINTS,
   encodeCustodyAccountBase64,
   encodeJlpPoolAccountBase64,
   encodeSplTokenVaultBase64,
@@ -297,7 +298,7 @@ export function createFixtureFetch(): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
-    if (url.includes("solana-rpc.publicnode.com") || url.includes("api.mainnet-beta.solana.com")) {
+    if (DEFAULT_SOLANA_RPC_ENDPOINTS.some((ep) => url.startsWith(ep))) {
       const rawBody =
         typeof init?.body === "string"
           ? init.body
@@ -318,6 +319,7 @@ export function createFixtureFetch(): typeof fetch {
           jsonrpc: "2.0",
           id: rpcReq.id ?? 1,
           result: {
+            absoluteSlot: FIXTURE_ONCHAIN_SNAPSHOT.slot,
             epoch: FIXTURE_ONCHAIN_SNAPSHOT.epoch,
             slotIndex: FIXTURE_ONCHAIN_SNAPSHOT.slotIndex,
             slotsInEpoch: FIXTURE_ONCHAIN_SNAPSHOT.slotsInEpoch,

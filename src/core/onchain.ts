@@ -1,7 +1,8 @@
 // Direct Solana Mainnet-Beta L1 JSON-RPC telemetry & deterministic Anchor/SPL binary account decoder.
 // Verifies live Slot/Epoch, Jupiter JLP Pool (5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq) AUM +
 // 6 Custody accounts + SPL Token Vault balances, and Jupiter Perps / Drift V2 program executability.
-// Supports primary + backup public RPC failover, 20s healthy edge cache, and Fail-Closed degradation.
+// Supports 4-node public RPC failover with soft cooldown, 2-round parallel batched reads (<=10 accounts/call),
+// 45s healthy edge cache, and strict Fail-Closed degradation.
 
 import { buildMemoAttestation } from "./memo.js";
 import {
@@ -23,6 +24,8 @@ import {
 export const DEFAULT_SOLANA_RPC_ENDPOINTS = [
   "https://solana-rpc.publicnode.com",
   "https://api.mainnet-beta.solana.com",
+  "https://solana-rpc.debridge.finance",
+  "https://solana.api.pocket.network",
 ] as const;
 
 const BPF_UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
@@ -34,8 +37,12 @@ export const JLP_POOL_DISCRIMINATOR = new Uint8Array([0xf1, 0x9a, 0x6d, 0x04, 0x
 export const JLP_CUSTODY_DISCRIMINATOR = new Uint8Array([0x01, 0xb8, 0x30, 0x51, 0x5d, 0x83, 0x3f, 0x91]);
 const FIXTURE_ISO = "2026-12-07T00:00:00.000Z";
 const FIXTURE_MS = Date.parse(FIXTURE_ISO);
-const RPC_CALL_TIMEOUT_MS = 3000;
-const RPC_TOTAL_DEADLINE_MS = 8500;
+export const RPC_CALL_TIMEOUT_MS = 6_000;
+export const RPC_ENDPOINT_BUDGET_MS = 8_000;
+export const RPC_TOTAL_DEADLINE_MS = 14_000;
+export const MAX_ACCOUNTS_PER_RPC_CALL = 10;
+export const ONCHAIN_CACHE_TTL_MS = 45_000;
+const ENDPOINT_COOLDOWN_MS = 180_000;
 
 function hasAnchorDiscriminator(bytes: Uint8Array, expected: Uint8Array): boolean {
   if (bytes.byteLength < expected.byteLength) return false;
@@ -509,6 +516,7 @@ interface RpcAccountInfo {
 }
 
 interface OnchainCacheEntry {
+  endpointsKey: string;
   expiresAt: number;
   snapshot: SolanaOnchainSnapshot;
   primaryEndpoint: string;
@@ -519,10 +527,18 @@ interface OnchainCacheEntry {
 }
 
 let onchainCache: OnchainCacheEntry | null = null;
-const CACHE_TTL_MS = 20_000;
+const rpcEndpointCooldownUntil = new Map<string, number>();
+
+function createInitialVaultMap(): Map<string, string> {
+  return new Map(FIXTURE_ONCHAIN_SNAPSHOT.jlpPool.custodies.map((c) => [c.address, c.tokenAccount]));
+}
+
+let knownVaultByCustody = createInitialVaultMap();
 
 export function clearOnchainCache(): void {
   onchainCache = null;
+  rpcEndpointCooldownUntil.clear();
+  knownVaultByCustody = createInitialVaultMap();
 }
 
 function sanitizeRpcEndpoints(customUrl?: string, explicitList?: string[]): string[] {
@@ -570,9 +586,18 @@ async function solanaRpcCall<T>(
   params: unknown[],
   fetcher: typeof fetch,
   timeoutMs = RPC_CALL_TIMEOUT_MS,
+  parentSignal?: AbortSignal,
 ): Promise<T> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => ctrl.abort(new Error(`RPC ${method} timeout (${timeoutMs}ms)`)), timeoutMs);
   try {
     const res = await fetcher(endpoint, {
       method: "POST",
@@ -585,6 +610,7 @@ async function solanaRpcCall<T>(
       signal: ctrl.signal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`HTTP ${res.status} on ${method}`);
     }
     const body = (await res.json()) as { result?: T; error?: { code?: number; message?: string } };
@@ -597,6 +623,7 @@ async function solanaRpcCall<T>(
     return body.result;
   } finally {
     clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -607,164 +634,250 @@ function extractBase64Data(acc: RpcAccountInfo | null | undefined): string | nul
   return null;
 }
 
+async function fetchAccountsChunked(
+  endpoint: string,
+  addresses: string[],
+  fetcher: typeof fetch,
+  remaining: () => number,
+  parentSignal: AbortSignal,
+): Promise<Map<string, RpcAccountInfo | null>> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const addr of addresses) {
+    if (!seen.has(addr)) {
+      seen.add(addr);
+      unique.push(addr);
+    }
+  }
+  const out = new Map<string, RpcAccountInfo | null>();
+  if (unique.length === 0) return out;
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += MAX_ACCOUNTS_PER_RPC_CALL) {
+    chunks.push(unique.slice(i, i + MAX_ACCOUNTS_PER_RPC_CALL));
+  }
+
+  const results = await Promise.all(
+    chunks.map((chunk) =>
+      solanaRpcCall<{ value: Array<RpcAccountInfo | null> }>(
+        endpoint,
+        "getMultipleAccounts",
+        [chunk, { encoding: "base64", commitment: "confirmed" }],
+        fetcher,
+        remaining(),
+        parentSignal,
+      ),
+    ),
+  );
+
+  for (let c = 0; c < chunks.length; c++) {
+    const chunk = chunks[c];
+    const values = results[c]?.value ?? [];
+    for (let i = 0; i < chunk.length; i++) {
+      out.set(chunk[i], values[i] ?? null);
+    }
+  }
+  return out;
+}
+
 async function probeSingleRpcEndpoint(
   endpoint: string,
   fetcher: typeof fetch,
-  deadlineMs: number,
+  endpointDeadlineMs: number,
+  callTimeoutMs: number,
 ): Promise<SolanaOnchainSnapshot> {
+  const endpointCtrl = new AbortController();
   const remaining = () => {
-    const ms = deadlineMs - Date.now();
-    if (ms <= 100) throw new Error("RPC deadline exceeded");
-    return Math.min(RPC_CALL_TIMEOUT_MS, ms);
+    const ms = endpointDeadlineMs - Date.now();
+    if (ms <= 50) throw new Error("RPC deadline exceeded");
+    return Math.min(callTimeoutMs, ms);
   };
 
-  const [slot, epochInfo, coreAccounts] = await Promise.all([
-    solanaRpcCall<number>(endpoint, "getSlot", [{ commitment: "confirmed" }], fetcher, remaining()),
-    solanaRpcCall<{ epoch: number; slotIndex: number; slotsInEpoch: number }>(
-      endpoint,
-      "getEpochInfo",
-      [{ commitment: "confirmed" }],
-      fetcher,
-      remaining(),
-    ),
-    solanaRpcCall<{ value: Array<RpcAccountInfo | null> }>(
-      endpoint,
-      "getMultipleAccounts",
-      [
-        [JUPITER_PERPS_PROGRAM_ID, JUPITER_JLP_POOL_ADDRESS, DRIFT_V2_PROGRAM_ID, DRIFT_STATE_PDA],
-        { encoding: "base64", commitment: "confirmed" },
-      ],
-      fetcher,
-      remaining(),
-    ),
-  ]);
+  try {
+    // Round 1 (2 parallel calls): getEpochInfo (provides absoluteSlot on mainnet RPCs) + 4 core accounts.
+    const [epochInfo, coreAccounts] = await Promise.all([
+      solanaRpcCall<{ absoluteSlot?: number; epoch: number; slotIndex: number; slotsInEpoch: number }>(
+        endpoint,
+        "getEpochInfo",
+        [{ commitment: "confirmed" }],
+        fetcher,
+        remaining(),
+        endpointCtrl.signal,
+      ),
+      solanaRpcCall<{ value: Array<RpcAccountInfo | null> }>(
+        endpoint,
+        "getMultipleAccounts",
+        [
+          [JUPITER_PERPS_PROGRAM_ID, JUPITER_JLP_POOL_ADDRESS, DRIFT_V2_PROGRAM_ID, DRIFT_STATE_PDA],
+          { encoding: "base64", commitment: "confirmed" },
+        ],
+        fetcher,
+        remaining(),
+        endpointCtrl.signal,
+      ),
+    ]);
 
-  if (!Number.isInteger(slot) || slot <= 0) {
-    throw new Error(`Invalid Solana slot: ${slot}`);
-  }
-  if (!epochInfo || !Number.isFinite(epochInfo.epoch) || !Number.isFinite(epochInfo.slotsInEpoch) || epochInfo.slotsInEpoch <= 0) {
-    throw new Error("Invalid getEpochInfo payload");
-  }
-
-  const [jupProgAcc, jlpPoolAcc, driftProgAcc, driftStateAcc] = coreAccounts.value ?? [];
-  const poolBase64 = extractBase64Data(jlpPoolAcc);
-  if (!poolBase64) {
-    throw new Error("Missing Jupiter JLP Pool account data");
-  }
-
-  const decodedPool = decodeJlpPoolAccount(poolBase64);
-  const jlpPoolOwnerVerified = jlpPoolAcc?.owner === JUPITER_PERPS_PROGRAM_ID;
-
-  const custodyAccountsRes = await solanaRpcCall<{ value: Array<RpcAccountInfo | null> }>(
-    endpoint,
-    "getMultipleAccounts",
-    [decodedPool.custodyAddresses, { encoding: "base64", commitment: "confirmed" }],
-    fetcher,
-    remaining(),
-  );
-
-  const parsedCustodies: JlpCustodyOnchainInfo[] = [];
-  const tokenAccountAddresses: string[] = [];
-
-  for (let i = 0; i < decodedPool.custodyAddresses.length; i++) {
-    const addr = decodedPool.custodyAddresses[i];
-    const acc = custodyAccountsRes.value?.[i];
-    const b64 = extractBase64Data(acc);
-    if (!b64) {
-      throw new Error(`Missing JLP Custody account ${addr}`);
+    if (!epochInfo || !Number.isFinite(epochInfo.epoch) || !Number.isFinite(epochInfo.slotsInEpoch) || epochInfo.slotsInEpoch <= 0) {
+      throw new Error("Invalid getEpochInfo payload");
     }
-    const c = decodeCustodyAccount(addr, b64, acc?.lamports ?? 0);
-    const custodyOwnerVerified = acc?.owner === JUPITER_PERPS_PROGRAM_ID;
-    tokenAccountAddresses.push(c.tokenAccount);
-    parsedCustodies.push({
-      address: c.address,
-      symbol: c.symbol,
-      mint: c.mint,
-      tokenAccount: c.tokenAccount,
-      decimals: c.decimals,
-      isStable: c.isStable,
-      poolVerified: c.poolVerified && custodyOwnerVerified,
-      vaultMintVerified: false,
-      accountBytes: c.accountBytes,
-      lamports: c.lamports,
-      vaultRawAmount: null,
-      vaultTokenBalance: null,
-    });
-  }
 
-  const vaultAccountsRes = await solanaRpcCall<{ value: Array<RpcAccountInfo | null> }>(
-    endpoint,
-    "getMultipleAccounts",
-    [tokenAccountAddresses, { encoding: "base64", commitment: "confirmed" }],
-    fetcher,
-    remaining(),
-  );
+    const [jupProgAcc, jlpPoolAcc, driftProgAcc, driftStateAcc] = coreAccounts.value ?? [];
+    const poolBase64 = extractBase64Data(jlpPoolAcc);
+    if (!poolBase64) {
+      throw new Error("Missing Jupiter JLP Pool account data");
+    }
 
-  for (let i = 0; i < parsedCustodies.length; i++) {
-    const vAcc = vaultAccountsRes.value?.[i];
-    const vB64 = extractBase64Data(vAcc);
-    if (!vB64) continue;
-    const v = decodeSplTokenVaultBalance(vB64, parsedCustodies[i].decimals, parsedCustodies[i].mint);
-    const splOwnerVerified = Boolean(vAcc?.owner && SPL_TOKEN_PROGRAM_IDS.has(vAcc.owner));
-    parsedCustodies[i].vaultMintVerified = v.vaultMintVerified && splOwnerVerified;
-    parsedCustodies[i].vaultRawAmount = v.rawAmount;
-    parsedCustodies[i].vaultTokenBalance = v.uiAmount;
-  }
+    const decodedPool = decodeJlpPoolAccount(poolBase64);
+    const jlpPoolOwnerVerified = jlpPoolAcc?.owner === JUPITER_PERPS_PROGRAM_ID;
 
-  const driftStateB64 = extractBase64Data(driftStateAcc);
-  const driftStateBytes = driftStateB64 ? base64ToBytes(driftStateB64).byteLength : 0;
+    // Prefetch known SPL token vaults in parallel with custody accounts (<=10 accounts per RPC call)
+    // to reduce 3 sequential round trips to 2 while still verifying every vault address from live custody bytes.
+    const predictedVaultAddresses: string[] = [];
+    for (const addr of decodedPool.custodyAddresses) {
+      const predicted = knownVaultByCustody.get(addr);
+      if (predicted) predictedVaultAddresses.push(predicted);
+    }
 
-  const programs: SolanaProgramHealthInfo[] = [
-    {
-      name: "Jupiter Perps",
-      programId: JUPITER_PERPS_PROGRAM_ID,
-      executable: Boolean(jupProgAcc?.executable),
-      lamports: jupProgAcc?.lamports ?? 0,
-      owner: jupProgAcc?.owner ?? null,
-    },
-    {
-      name: "Drift Protocol V2",
-      programId: DRIFT_V2_PROGRAM_ID,
-      executable: Boolean(driftProgAcc?.executable),
-      lamports: driftProgAcc?.lamports ?? 0,
-      owner: driftProgAcc?.owner ?? null,
-      stateAccount: {
-        address: DRIFT_STATE_PDA,
-        dataBytes: driftStateBytes,
-        ownerVerified: driftStateAcc?.owner === DRIFT_V2_PROGRAM_ID && driftStateBytes > 0,
+    const hasEpochSlot = Number.isInteger(epochInfo.absoluteSlot) && (epochInfo.absoluteSlot as number) > 0;
+    const slotPromise = hasEpochSlot
+      ? Promise.resolve(epochInfo.absoluteSlot as number)
+      : solanaRpcCall<number>(
+          endpoint,
+          "getSlot",
+          [{ commitment: "confirmed" }],
+          fetcher,
+          remaining(),
+          endpointCtrl.signal,
+        );
+
+    const [slot, custodyMap, prefetchedVaultMap] = await Promise.all([
+      slotPromise,
+      fetchAccountsChunked(endpoint, decodedPool.custodyAddresses, fetcher, remaining, endpointCtrl.signal),
+      predictedVaultAddresses.length > 0
+        ? fetchAccountsChunked(endpoint, predictedVaultAddresses, fetcher, remaining, endpointCtrl.signal)
+        : Promise.resolve(new Map<string, RpcAccountInfo | null>()),
+    ]);
+
+    if (!Number.isInteger(slot) || slot <= 0) {
+      throw new Error(`Invalid Solana slot: ${slot}`);
+    }
+
+    const parsedCustodies: JlpCustodyOnchainInfo[] = [];
+    const missingVaultAddresses: string[] = [];
+
+    for (const addr of decodedPool.custodyAddresses) {
+      const acc = custodyMap.get(addr);
+      const b64 = extractBase64Data(acc);
+      if (!b64) {
+        throw new Error(`Missing JLP Custody account ${addr}`);
+      }
+      const c = decodeCustodyAccount(addr, b64, acc?.lamports ?? 0);
+      const custodyOwnerVerified = acc?.owner === JUPITER_PERPS_PROGRAM_ID;
+      if (c.poolVerified && custodyOwnerVerified) {
+        knownVaultByCustody.set(c.address, c.tokenAccount);
+      }
+      if (!prefetchedVaultMap.has(c.tokenAccount)) {
+        missingVaultAddresses.push(c.tokenAccount);
+      }
+      parsedCustodies.push({
+        address: c.address,
+        symbol: c.symbol,
+        mint: c.mint,
+        tokenAccount: c.tokenAccount,
+        decimals: c.decimals,
+        isStable: c.isStable,
+        poolVerified: c.poolVerified && custodyOwnerVerified,
+        vaultMintVerified: false,
+        accountBytes: c.accountBytes,
+        lamports: c.lamports,
+        vaultRawAmount: null,
+        vaultTokenBalance: null,
+      });
+    }
+
+    // Round 3 only runs when a custody vault rotated or a new custody was added on-chain.
+    if (missingVaultAddresses.length > 0) {
+      const extraVaults = await fetchAccountsChunked(
+        endpoint,
+        missingVaultAddresses,
+        fetcher,
+        remaining,
+        endpointCtrl.signal,
+      );
+      for (const [k, v] of extraVaults.entries()) {
+        prefetchedVaultMap.set(k, v);
+      }
+    }
+
+    for (let i = 0; i < parsedCustodies.length; i++) {
+      const vAcc = prefetchedVaultMap.get(parsedCustodies[i].tokenAccount);
+      const vB64 = extractBase64Data(vAcc);
+      if (!vB64) continue;
+      const v = decodeSplTokenVaultBalance(vB64, parsedCustodies[i].decimals, parsedCustodies[i].mint);
+      const splOwnerVerified = Boolean(vAcc?.owner && SPL_TOKEN_PROGRAM_IDS.has(vAcc.owner));
+      parsedCustodies[i].vaultMintVerified = v.vaultMintVerified && splOwnerVerified;
+      parsedCustodies[i].vaultRawAmount = v.rawAmount;
+      parsedCustodies[i].vaultTokenBalance = v.uiAmount;
+    }
+
+    const driftStateB64 = extractBase64Data(driftStateAcc);
+    const driftStateBytes = driftStateB64 ? base64ToBytes(driftStateB64).byteLength : 0;
+
+    const programs: SolanaProgramHealthInfo[] = [
+      {
+        name: "Jupiter Perps",
+        programId: JUPITER_PERPS_PROGRAM_ID,
+        executable: Boolean(jupProgAcc?.executable),
+        lamports: jupProgAcc?.lamports ?? 0,
+        owner: jupProgAcc?.owner ?? null,
       },
-    },
-  ];
+      {
+        name: "Drift Protocol V2",
+        programId: DRIFT_V2_PROGRAM_ID,
+        executable: Boolean(driftProgAcc?.executable),
+        lamports: driftProgAcc?.lamports ?? 0,
+        owner: driftProgAcc?.owner ?? null,
+        stateAccount: {
+          address: DRIFT_STATE_PDA,
+          dataBytes: driftStateBytes,
+          ownerVerified: driftStateAcc?.owner === DRIFT_V2_PROGRAM_ID && driftStateBytes > 0,
+        },
+      },
+    ];
 
-  return {
-    rpcEndpoint: redactRpcEndpoint(endpoint),
-    slot,
-    epoch: epochInfo.epoch,
-    slotIndex: epochInfo.slotIndex,
-    slotsInEpoch: epochInfo.slotsInEpoch,
-    programs,
-    jlpPool: {
-      address: JUPITER_JLP_POOL_ADDRESS,
-      name: decodedPool.name,
-      ownerVerified: jlpPoolOwnerVerified,
-      dataBytes: decodedPool.dataBytes,
-      aumUsd: decodedPool.aumUsd,
-      aumUsdRaw: decodedPool.aumUsdRaw,
-      custodyCount: parsedCustodies.length,
-      decodedFields: [
-        "name",
-        "custodies",
-        "aumUsd",
-        "custody.poolPubkey",
-        "custody.mint",
-        "custody.decimals",
-        "custody.isStable",
-        "splVault.mint",
-        "splVault.amount",
-      ],
-      custodies: parsedCustodies,
-    },
-  };
+    return {
+      rpcEndpoint: redactRpcEndpoint(endpoint),
+      slot,
+      epoch: epochInfo.epoch,
+      slotIndex: epochInfo.slotIndex,
+      slotsInEpoch: epochInfo.slotsInEpoch,
+      programs,
+      jlpPool: {
+        address: JUPITER_JLP_POOL_ADDRESS,
+        name: decodedPool.name,
+        ownerVerified: jlpPoolOwnerVerified,
+        dataBytes: decodedPool.dataBytes,
+        aumUsd: decodedPool.aumUsd,
+        aumUsdRaw: decodedPool.aumUsdRaw,
+        custodyCount: parsedCustodies.length,
+        decodedFields: [
+          "name",
+          "custodies",
+          "aumUsd",
+          "custody.poolPubkey",
+          "custody.mint",
+          "custody.decimals",
+          "custody.isStable",
+          "splVault.mint",
+          "splVault.amount",
+        ],
+        custodies: parsedCustodies,
+      },
+    };
+  } catch (err) {
+    endpointCtrl.abort(err);
+    throw err;
+  }
 }
 
 export function buildSolanaOnchainHealthReport(
@@ -925,10 +1038,14 @@ export async function fetchSolanaOnchainHealth(
     customRpcUrl?: string;
     rpcEndpoints?: string[];
     nowMs?: number;
+    callTimeoutMs?: number;
+    endpointBudgetMs?: number;
+    totalDeadlineMs?: number;
   } = {},
   fetcher: typeof fetch = fetch,
 ): Promise<SolanaOnchainPerpsHealthReport> {
   const endpoints = sanitizeRpcEndpoints(opts.customRpcUrl, opts.rpcEndpoints);
+  const endpointsKey = endpoints.join("|");
   const primaryEndpoint = endpoints[0];
   const backupEndpoints = endpoints.slice(1);
 
@@ -945,7 +1062,7 @@ export async function fetchSolanaOnchainHealth(
   }
 
   const now = Date.now();
-  if (onchainCache && onchainCache.expiresAt > now) {
+  if (onchainCache && onchainCache.endpointsKey === endpointsKey && onchainCache.expiresAt > now) {
     return buildSolanaOnchainHealthReport(onchainCache.snapshot, "live", {
       includeCustodies: opts.includeCustodies,
       primaryEndpoint: onchainCache.primaryEndpoint,
@@ -957,21 +1074,34 @@ export async function fetchSolanaOnchainHealth(
     });
   }
 
+  const callTimeoutMs = opts.callTimeoutMs ?? RPC_CALL_TIMEOUT_MS;
+  const endpointBudgetMs = opts.endpointBudgetMs ?? RPC_ENDPOINT_BUDGET_MS;
+  const totalDeadlineMs = opts.totalDeadlineMs ?? RPC_TOTAL_DEADLINE_MS;
+
+  // Try endpoints not in recent failure cooldown first; still try cooled-down endpoints before failing closed.
+  const readyEndpoints = endpoints.filter((ep) => (rpcEndpointCooldownUntil.get(ep) ?? 0) <= now);
+  const cooledDownEndpoints = endpoints.filter((ep) => (rpcEndpointCooldownUntil.get(ep) ?? 0) > now);
+  const orderedEndpoints = [...readyEndpoints, ...cooledDownEndpoints];
+
   const errors: string[] = [];
-  const deadlineMs = now + RPC_TOTAL_DEADLINE_MS;
-  for (let idx = 0; idx < endpoints.length; idx++) {
-    const endpoint = endpoints[idx];
-    if (Date.now() >= deadlineMs) {
+  const deadlineMs = now + totalDeadlineMs;
+  for (let idx = 0; idx < orderedEndpoints.length; idx++) {
+    const endpoint = orderedEndpoints[idx];
+    const currentNow = Date.now();
+    if (currentNow >= deadlineMs) {
       errors.push(`${redactRpcEndpoint(endpoint)}: skipped due to total RPC deadline`);
       break;
     }
+    const perEndpointDeadline = Math.min(deadlineMs, currentNow + endpointBudgetMs);
     try {
-      const snap = await probeSingleRpcEndpoint(endpoint, fetcher, deadlineMs);
+      const snap = await probeSingleRpcEndpoint(endpoint, fetcher, perEndpointDeadline, callTimeoutMs);
+      rpcEndpointCooldownUntil.delete(endpoint);
+      const fallbackUsed = endpoint !== primaryEndpoint;
       const report = buildSolanaOnchainHealthReport(snap, "live", {
         includeCustodies: opts.includeCustodies,
         primaryEndpoint,
         backupEndpoints,
-        fallbackUsed: idx > 0,
+        fallbackUsed,
         attemptedCount: idx + 1,
         errors,
         nowMs: opts.nowMs,
@@ -979,17 +1109,19 @@ export async function fetchSolanaOnchainHealth(
 
       if (report.l1Status === "HEALTHY") {
         onchainCache = {
-          expiresAt: now + CACHE_TTL_MS,
+          endpointsKey,
+          expiresAt: Date.now() + ONCHAIN_CACHE_TTL_MS,
           snapshot: snap,
           primaryEndpoint: redactRpcEndpoint(primaryEndpoint)!,
           backupEndpoints: backupEndpoints.map((u) => redactRpcEndpoint(u)!),
-          fallbackUsed: idx > 0,
+          fallbackUsed,
           attemptedCount: idx + 1,
           errors: [...errors],
         };
       }
       return report;
     } catch (err) {
+      rpcEndpointCooldownUntil.set(endpoint, Date.now() + ENDPOINT_COOLDOWN_MS);
       errors.push(`${redactRpcEndpoint(endpoint)}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -1003,7 +1135,7 @@ export async function fetchSolanaOnchainHealth(
       primaryEndpoint,
       backupEndpoints,
       fallbackUsed: true,
-      attemptedCount: endpoints.length,
+      attemptedCount: orderedEndpoints.length,
       errors,
       nowMs: opts.nowMs,
     },
