@@ -4,7 +4,7 @@
 > **Hackathon:** Solana Foundation — Perps and Prediction Markets (`$50,000` Main Track)  
 > **Live Terminal URL:** `https://solana-perps-pred-sentinel.yan8925298.workers.dev`  
 > **Repository:** `https://github.com/xgbtxy/solana-perps-pred-sentinel`  
-> **Demo Video (MP4):** `https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.1.0/solana-perps-pred-sentinel-demo.mp4`  
+> **Demo Video (40s 1440×900 MP4 · `v0.2.0`):** `https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.2.0/solana-perps-pred-sentinel-demo-v0.2.0.mp4`  
 > **Compliance Positioning:** 100% read-only analytics, Solana Mainnet-Beta L1 Anchor account verification & unsigned Solana Memo v2 SHA-256 attestations. Zero private keys, zero custody, zero trade execution. Not financial or wagering advice.
 
 ---
@@ -12,7 +12,7 @@
 ## Part 1 — Loom / Video Walkthrough Script
 
 ### `0:00 – 0:25` · Live Solana Mainnet-Beta L1 JLP Pool & Program Anchor Verification
-- **Screen:** Open the dark-mode Interactive Judge Terminal (`GET /`). Highlight the `v0.2.0` header badges and the top **Solana Mainnet-Beta L1 Anchor Decoder Banner** (`Slot · JLP On-Chain AUM $580.85M · 6 Custodies Verified · Gate: SAFE`). Click **`Probe Live Solana L1 RPC`** to switch to **Tab 5 (`Solana L1 JLP & Program Health`)** and show real-time RPC decoding of the 6 JLP Custody SPL Vaults (`SOL`, `ETH`, `WBTC`, `USDC`, `USDT`, `JupUSD`) plus `executable: true` on Jupiter Perps and Drift V2.
+- **Screen:** Open the dark-mode Interactive Judge Terminal (`GET /`). Highlight the `v0.2.0` header badges and the auto-hydrated live **Solana Mainnet-Beta L1 Anchor Decoder Banner** (`Slot · JLP On-Chain AUM ~$577M+ · 6 Custodies Verified · Gate: SAFE (HEALTHY) · catalog:live`, backed by 4-RPC failover & 45s cache). Click **`Probe Live Solana L1 RPC`** to switch to **Tab 5 (`Solana L1 JLP & Program Health`)** and show real-time RPC decoding of the 6 JLP Custody SPL Vaults (`SOL`, `ETH`, `WBTC`, `USDC`, `USDT`, `JupUSD`) plus `executable: true` on Jupiter Perps and Drift V2.
 - **Voiceover:**
   > "Hi Solana judges — this is **Solana Perps & Prediction Sentinel v0.2.0**, built for the Perps and Prediction Markets Hackathon. Before sizing any trade, an autonomous agent must verify both Solana L1 solvency and cross-market positioning. Clicking **Probe Live Solana L1 RPC** queries Solana Mainnet-Beta directly, byte-decoding the **Jupiter JLP Pool** `u128` AUM (`$580M+`), all **6 Custody accounts and SPL Token Vaults**, and verifying **Jupiter Perps** and **Drift Protocol V2** program executability — with automatic fail-closed `BLOCK` gating if L1 state degrades."
 

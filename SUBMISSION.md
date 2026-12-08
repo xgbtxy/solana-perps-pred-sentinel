@@ -29,7 +29,7 @@ Solana Perps & Prediction Sentinel (v0.2.0) is a 100% read-only autonomous risk 
 Solana Perps & Prediction Sentinel (v0.2.0) bridges the critical risk blindness facing Solana perpetuals traders and autonomous AI agents operating across perp DEXs and prediction markets.
 
 WHAT IT SOLVES
-1. Off-Chain L1 Blindness: Agents routinely read off-chain perp REST feeds without verifying Solana L1 state. Our `solana_onchain_perps_health` engine queries Solana Mainnet-Beta JSON-RPC directly (with primary/backup failover) to byte-decode the Jupiter JLP Pool Anchor account (`u128` AUM ~$580M+), verify all 6 Custody accounts and SPL Token vaults (SOL, ETH, WBTC, USDC, USDT, JupUSD), and confirm Jupiter Perps and Drift Protocol V2 `executable: true` status—automatically tripping a fail-closed `BLOCK` pre-trade gate on L1 degradation.
+1. Off-Chain L1 Blindness: Agents routinely read off-chain perp REST feeds without verifying Solana L1 state. Our `solana_onchain_perps_health` engine queries Solana Mainnet-Beta JSON-RPC directly (with 4-RPC public failover, soft cooldown, 2-round batched reads, and 45s healthy edge cache) to byte-decode the Jupiter JLP Pool Anchor account (`u128` AUM ~$580M+), verify all 6 Custody accounts and SPL Token vaults (SOL, ETH, WBTC, USDC, USDT, JupUSD), and confirm Jupiter Perps and Drift Protocol V2 `executable: true` status—automatically tripping a fail-closed `BLOCK` pre-trade gate on L1 degradation.
 2. Pre-Trade Leverage & Liquidation Squeeze Risk: Our `perps_pretrade_risk_guard` (`GET/POST /api/pretrade-risk`) and `perps_funding_radar` tools decompose Solana perp risk into 4 transparent factors (0-100): Funding Crowding (0-45), Basis Dislocation (0-30), Liquidity/OI Fragility (0-15), and Turnover Overhang (0-10). They return side-aware (LONG/SHORT) SAFE/CAUTION/BLOCK verdicts, a deterministic recommended max leverage ceiling (1x-10x), net liquidation safety margin (initial margin minus tiered MMR, Mark-Oracle basis drag, and 7-day adverse funding carry), 24h move safety multiples, prediction-market event-risk cross-checks, and safer Solana perp alternatives.
 3. Cross-Market Perp vs. Prediction Divergence: `cross_market_divergence` pairs SOL, BTC, or ETH Solana perp funding/basis positioning against real Polymarket CLOB & Kalshi implied probabilities to surface regimes such as `PERPS_EUPHORIC_VS_PREDICTION_SKEPTICAL` and `PERPS_PANIC_SHORT_VS_PREDICTION_RESILIENT`.
 4. Prediction "Paper Liquidity" & Resolution Lag Traps: `prediction_depth_audit` walks real CLOB orderbooks across $100 / $1,000 / $5,000 VWAP slippage tiers, calculates closed-form max safe exit clips (<=150 bps), exposes Paper-vs-Real liquidity illusions, and flags post-expiry / >=0.95 convergence resolution lag. `market_compare_matrix` ranks 2-5 venues side by side with an automatic `NO SAFE PICK` guardrail.
@@ -37,7 +37,7 @@ WHAT IT SOLVES
 ZERO-KEY COMPLIANCE & PROTOCOL HARDENING
 - 100% read-only analytics: holds zero private keys, executes zero trades, provides no custody, and is not financial, investment, or wagering advice.
 - Unsigned Solana Memo v2 SHA-256 Attestation: Every analytical response generates a canonical SHA-256 `decisionDigest` and an unsigned Solana Memo v2 instruction (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`, `keys: []`) so any user or keeper wallet can anchor pre-trade audit proofs on-chain without trusting server keys.
-- Native Solana USDC x402 v2 Settlement & MCP Discovery: All 6 paid tools ($0.01-$0.02 Solana Mainnet USDC via x402 v2) offer free `?sample=true` deterministic previews, strict pre-facilitator schema/SSRF validation, OpenAPI 3.1, `/.well-known/x402`, `/llms.txt`, Official MCP Registry listing, and a zero-CDN Dark Interactive Judge Terminal (`GET /`). Backed by 50/50 automated unit and HTTP/MCP integration tests.
+- Native Solana USDC x402 v2 Settlement & MCP Discovery: All 6 paid tools ($0.01-$0.02 Solana Mainnet USDC via x402 v2) offer free `?sample=true` deterministic previews, strict pre-facilitator schema/SSRF validation, OpenAPI 3.1, `/.well-known/x402`, `/llms.txt`, Official MCP Registry listing, and a zero-CDN Dark Interactive Judge Terminal (`GET /`). Backed by 52/52 automated unit and HTTP/MCP integration tests.
 ```
 
 ### Live URL
@@ -57,7 +57,7 @@ https://registry.modelcontextprotocol.io/v0.1/servers?search=solana-perps-pred-s
 
 ### Demo Video URL
 ```text
-https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.1.0/solana-perps-pred-sentinel-demo.mp4
+https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.2.0/solana-perps-pred-sentinel-demo-v0.2.0.mp4
 ```
 
 ### Tech Stack
@@ -67,7 +67,7 @@ TypeScript, Cloudflare Workers, Solana Mainnet-Beta JSON-RPC (Direct Anchor/SPL 
 
 ### Solana Integration
 ```text
-1. Direct Solana Mainnet-Beta L1 Anchor & SPL Binary Decoding: Calls `getSlot`, `getEpochInfo`, and `getMultipleAccounts` (with primary + backup public RPC failover) to byte-decode Jupiter JLP Pool (`5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq`) `u128` AUM and all 6 Custody accounts + SPL Token vault `u64` balances, while verifying `executable: true` and PDA ownership for Jupiter Perps (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) and Drift Protocol V2 (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`, State PDA `5zpq7DvB6UdFFvpmBPspGPNfUGoBRRCE2HHg5u3gxcsN`).
+1. Direct Solana Mainnet-Beta L1 Anchor & SPL Binary Decoding: Calls `getSlot`, `getEpochInfo`, and `getMultipleAccounts` (with 4-RPC public failover, soft cooldown, 2-round parallel batched reads, and 45s healthy edge cache) to byte-decode Jupiter JLP Pool (`5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq`) `u128` AUM and all 6 Custody accounts + SPL Token vault `u64` balances, while verifying `executable: true` and PDA ownership for Jupiter Perps (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) and Drift Protocol V2 (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`, State PDA `5zpq7DvB6UdFFvpmBPspGPNfUGoBRRCE2HHg5u3gxcsN`).
 2. Native Solana Mainnet USDC x402 v2 Micropayments: All 6 paid analytical tools settle per call ($0.01-$0.02) in Solana Mainnet USDC (`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` on CAIP-2 `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`) with HTTP 402 `PAYMENT-REQUIRED` headers and fail-closed verification/settlement.
 3. Read-Only Analytics + Unsigned Solana Memo v2 SHA-256 Attestation (Zero Private Keys): Every risk report computes a deterministic canonical JSON SHA-256 `decisionDigest` and outputs an unsigned Solana Memo v2 instruction (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`, `keys: []`, UTF-8 + Base64 data) for optional client-side on-chain audit anchoring with zero server-side key custody.
 ```
@@ -106,7 +106,7 @@ Traders and autonomous AI agents operating across **Solana perpetual futures** a
 4. **Prediction "Paper Liquidity" & Convergence Resolution Lag (`>=0.95` / `<=0.05`):** Headline liquidity figures mask thin CLOBs where `$1,000–$5,000` exits slip severely, while `98¢` contracts near or past `endDate` suffer UMA/oracle dispute lockup drag.
 
 ### 2. Why It Belongs on Solana
-1. **Direct Solana Mainnet-Beta L1 Binary Decoding:** Queries `getSlot`, `getEpochInfo`, and `getMultipleAccounts` directly on Solana Mainnet-Beta RPC (with primary/backup failover) to byte-decode **Jupiter JLP Pool** (`5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq`) `u128` `aumUsd` (`~$580.8M`), all **6 Custody accounts** (`SOL`, `ETH`, `WBTC`, `USDC`, `USDT`, `JupUSD`) + **SPL Token Vault** `u64` balances, and verify **Jupiter Perps** (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) & **Drift Protocol V2** (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`) `executable: true` + Drift State PDA ownership.
+1. **Direct Solana Mainnet-Beta L1 Binary Decoding:** Queries `getSlot`, `getEpochInfo`, and `getMultipleAccounts` directly on Solana Mainnet-Beta RPC (with 4-RPC public failover, soft cooldown, 2-round batched reads & 45s healthy edge cache) to byte-decode **Jupiter JLP Pool** (`5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq`) `u128` `aumUsd` (`~$580M+`), all **6 Custody accounts** (`SOL`, `ETH`, `WBTC`, `USDC`, `USDT`, `JupUSD`) + **SPL Token Vault** `u64` balances, and verify **Jupiter Perps** (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) & **Drift Protocol V2** (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`) `executable: true` + Drift State PDA ownership.
 2. **Sub-Cent Agentic Settlement in Solana USDC (`x402 v2`):** Every analytical call (`$0.01–$0.02`) settles directly in **Solana Mainnet USDC** (`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` on `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`).
 3. **Unsigned Solana Memo v2 On-Chain Audit Trail:** Every report computes a canonical **SHA-256 `decisionDigest`** and returns an unsigned **Solana Memo v2 instruction** (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`, `keys: []`) so any Solana wallet or keeper bot can anchor its pre-trade risk check on-chain with zero server-held keys.
 
@@ -121,7 +121,7 @@ Available simultaneously via **Zero-CDN Dark Interactive Judge Terminal (`GET /`
 
 ### 4. Execution Quality & Protocol Hardening
 - **Fail-Closed L1 RPC & x402 v2 Security:** Fail-closed `preTradeGate: "BLOCK"` on L1 RPC outage or non-executable program state; `402-before-validation` on unpaid calls; strict `additionalProperties: false` & SSRF validation **before** facilitator `/verify` on paid calls; paid JSON-RPC batches rejected (`400 -32600`, zero settlement); id-less MCP notifications return `202` with zero settlement.
-- **Glama A-Grade & Open Discovery:** Imperative tool descriptions, zero parenthetical fragments, read-only MCP `annotations`, OpenAPI `3.1.0` with `x-payment-info`, `/.well-known/x402`, `/llms.txt`, Official MCP Registry `server.json` (`v0.2.0`), and `50/50` passing automated tests.
+- **Glama A-Grade & Open Discovery:** Imperative tool descriptions, zero parenthetical fragments, read-only MCP `annotations`, OpenAPI `3.1.0` with `x-payment-info`, `/.well-known/x402`, `/llms.txt`, Official MCP Registry `server.json` (`v0.2.0`), and `52/52` passing automated tests.
 
 ---
 

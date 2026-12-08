@@ -158,22 +158,22 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
   a { color: #5eead4; text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 48px; }
-  .hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 14px 18px 36px; }
+  .hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 11px; margin-bottom: 10px; }
   .brand { display: flex; align-items: center; gap: 12px; }
-  .logo { width: 44px; height: 44px; border-radius: 11px; background: linear-gradient(135deg, var(--sol-purple), var(--sol-green)); display: grid; place-items: center; font-family: var(--mono); font-weight: 900; color: #050811; font-size: 14px; }
-  h1 { margin: 0; font-size: 21px; letter-spacing: -0.02em; }
-  .sub { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
-  .meta-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .logo { width: 42px; height: 42px; border-radius: 11px; background: linear-gradient(135deg, var(--sol-purple), var(--sol-green)); display: grid; place-items: center; font-family: var(--mono); font-weight: 900; color: #050811; font-size: 14px; }
+  h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+  .sub { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+  .meta-pills { display: flex; flex-wrap: wrap; gap: 7px; }
   .pill { font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: #a7f3d0; }
-  .disclaimer { background: rgba(153, 69, 255, 0.1); border: 1px solid rgba(20, 241, 149, 0.32); border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #d8e6ff; margin-bottom: 14px; }
-  .l1-banner { background: linear-gradient(135deg, rgba(20, 241, 149, 0.08), rgba(153, 69, 255, 0.12)); border: 1px solid rgba(20, 241, 149, 0.38); border-radius: 12px; padding: 12px 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
-  .l1-metrics { display: flex; flex-wrap: wrap; gap: 16px; font-family: var(--mono); font-size: 12px; }
+  .disclaimer { background: rgba(153, 69, 255, 0.1); border: 1px solid rgba(20, 241, 149, 0.32); border-radius: 10px; padding: 8px 12px; font-size: 11.5px; color: #d8e6ff; margin-bottom: 10px; }
+  .l1-banner { background: linear-gradient(135deg, rgba(20, 241, 149, 0.08), rgba(153, 69, 255, 0.12)); border: 1px solid rgba(20, 241, 149, 0.38); border-radius: 12px; padding: 10px 14px; margin-bottom: 12px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+  .l1-metrics { display: flex; flex-wrap: wrap; gap: 14px; font-family: var(--mono); font-size: 12px; }
   .l1-metrics strong { color: var(--sol-green); }
-  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-  .tab-btn { cursor: pointer; border-radius: 9px; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 9px 14px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.01em; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+  .tab-btn { cursor: pointer; border-radius: 9px; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 8px 12px; font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
   .tab-btn.active { background: linear-gradient(135deg, rgba(153,69,255,0.34), rgba(20,241,149,0.22)); border-color: var(--sol-green); color: #fff; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px; margin-bottom: 16px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; margin-bottom: 12px; }
   input[type="text"] { background: #070d18; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 11px; font-family: var(--mono); font-size: 12.5px; width: 230px; }
   button { cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); padding: 7px 11px; font-size: 12px; font-weight: 600; transition: border-color 0.15s, background 0.15s; }
   button:hover { border-color: var(--sol-green); background: #182742; }
@@ -181,9 +181,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   button.chip { font-family: var(--mono); padding: 6px 10px; font-size: 11.5px; }
   button.chip.active { border-color: var(--sol-green); background: rgba(20, 241, 149, 0.16); color: #fff; }
   button.chip.trap { border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
-  .grid { display: grid; grid-template-columns: 1.44fr 1fr; gap: 16px; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1.52fr) minmax(0, 1fr); gap: 14px; }
+  .grid > div { min-width: 0; }
   @media (max-width: 940px) { .grid { grid-template-columns: 1fr; } }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 13px; margin-bottom: 14px; min-width: 0; overflow: hidden; }
   .panel h2 { margin: 0 0 10px; font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #99f6e4; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
   @media (max-width: 620px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
@@ -202,8 +203,9 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; }
-  pre { background: #060a13; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; color: #c7e0ff; margin: 8px 0 0; max-height: 280px; }
-  .tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  pre { background: #060a13; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; max-width: 100%; font-family: var(--mono); font-size: 11.2px; color: #c7e0ff; margin: 8px 0 0; max-height: 220px; }
+  .tools-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+  @media (max-width: 940px) { .tools-grid { grid-template-columns: 1fr; } }
   .tool-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
   .tool-top { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 12.5px; gap: 6px; }
   .badge-price { background: rgba(20, 241, 149, 0.14); border: 1px solid rgba(20, 241, 149, 0.45); color: #6ee7b7; padding: 2px 7px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -254,8 +256,6 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       <button id="btnHeroOpenTab">Inspect 6 JLP Custodies</button>
     </div>
   </section>
-
-  <section class="tools-grid">${toolCards}</section>
 
   <nav class="tabs" role="tablist" aria-label="Sentinel analytical views">
     <button class="tab-btn active" data-tab="divergence" id="tabBtnDivergence">1. Cross-Market Divergence (Flagship)</button>
@@ -432,6 +432,11 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       </section>
     </div>
   </div>
+
+  <section style="margin-top:4px;">
+    <h2 style="font-size:13px;text-transform:uppercase;letter-spacing:0.06em;color:#99f6e4;margin:0 0 10px;">6 Standardized Paid Tools (x402 v2 Solana Mainnet USDC · Free ?sample=true Preview)</h2>
+    <div class="tools-grid">${toolCards}</div>
+  </section>
 
   <footer class="footer-links">
     <a href="/api/catalog">/api/catalog</a>
@@ -878,14 +883,19 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     }
   }
 
-  async function loadLiveCatalog(switchToOnchain) {
-    $("perpsStatus").textContent = "Fetching live Solana L1 RPC, perps & prediction catalog...";
-    $("onchainStatus").textContent = "Probing live Solana Mainnet-Beta L1 RPC...";
+  async function loadLiveCatalog(switchToOnchain, writeConfigOutput) {
+    const updateCfg = writeConfigOutput !== false;
+    if (updateCfg) {
+      $("perpsStatus").textContent = "Fetching live Solana L1 RPC, perps & prediction catalog...";
+      $("onchainStatus").textContent = "Probing live Solana Mainnet-Beta L1 RPC...";
+    }
     if (switchToOnchain) switchTab("onchain");
     try {
       const r = await fetch("/api/catalog");
       const j = await r.json();
-      $("perpsStatus").textContent = "Live catalog: " + j.perpsCount + " perps (" + j.perpsSource + ") + " + j.predictionsCount + " pred (" + j.predictionsSource + ")";
+      if (updateCfg) {
+        $("perpsStatus").textContent = "Live catalog: " + j.perpsCount + " perps (" + j.perpsSource + ") + " + j.predictionsCount + " pred (" + j.predictionsSource + ")";
+      }
       if (j.solanaL1) {
         renderOnchainData({
           l1Status: j.solanaL1.l1Status,
@@ -899,10 +909,14 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
           jlpPool: j.solanaL1.jlpPool
         }, "catalog:" + j.onchainSource);
       }
-      $("configOutput").textContent = JSON.stringify(j, null, 2);
+      if (updateCfg) {
+        $("configOutput").textContent = JSON.stringify(j, null, 2);
+      }
     } catch (e) {
-      $("perpsStatus").textContent = "Error: " + e.message;
-      $("onchainStatus").textContent = "Error: " + e.message;
+      if (updateCfg) {
+        $("perpsStatus").textContent = "Error: " + e.message;
+        $("onchainStatus").textContent = "Error: " + e.message;
+      }
     }
   }
 
@@ -980,6 +994,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   loadDivergence("SOL", "");
   loadPretradeGuard("SOL-PERP", "LONG", 3, false);
   loadOnchainSample(true, false);
+  loadLiveCatalog(false, false);
   loadPerpsRadar("", "", false);
   loadPredictionAudit("sol-above-80-dec", false);
   runCompare(["SOL-PERP", "BTC-PERP", "sol-above-80-dec", "thin-meme-pred-trap"], false);

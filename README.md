@@ -12,10 +12,11 @@ Autonomous, **100% read-only Solana Mainnet-Beta L1 JLP/Drift on-chain verifier,
 
 ## Live Terminal Screenshots & Demo Video
 - **Live Terminal:** [https://solana-perps-pred-sentinel.yan8925298.workers.dev](https://solana-perps-pred-sentinel.yan8925298.workers.dev)
-- **Interactive Demo Video (35s MP4):** [solana-perps-pred-sentinel-demo.mp4](https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.1.0/solana-perps-pred-sentinel-demo.mp4)
+- **Interactive Demo Video (40s 1440×900 MP4 · `v0.2.0`):** [solana-perps-pred-sentinel-demo-v0.2.0.mp4](https://github.com/xgbtxy/solana-perps-pred-sentinel/releases/download/v0.2.0/solana-perps-pred-sentinel-demo-v0.2.0.mp4)
 
-![Solana Perps & Prediction Divergence Terminal](./docs/screenshots/divergence-gauge.png)
-![Live Solana Perps Funding & Basis Radar](./docs/screenshots/perps-radar-live.png)
+![v0.2.0 Pre-Trade Risk Guard & Live Solana L1 JLP Anchor Banner](./docs/screenshots/pretrade-risk-guard-v02.png)
+![v0.2.0 Live Solana Perps Funding & Basis Radar](./docs/screenshots/perps-radar-live.png)
+![v0.2.0 Solana Perps & Prediction Divergence Terminal](./docs/screenshots/divergence-gauge.png)
 
 ---
 
@@ -25,7 +26,7 @@ Autonomous, **100% read-only Solana Mainnet-Beta L1 JLP/Drift on-chain verifier,
    - Synthesizes deterministic **0-100 4-factor risk scoring** (`Funding Crowding 0..45`, `Basis Dislocation 0..30`, `Liquidity Fragility 0..15`, `Turnover Overhang 0..10`) with **`LOW / MEDIUM / HIGH / CRITICAL`** risk levels and fail-closed **`SAFE / CAUTION / BLOCK`** verdicts.
    - Computes **recommended max leverage ceiling (`1x–10x`)**, **net liquidation safety margin** (initial margin minus tiered `5%/10%` MMR, Mark-Oracle basis drag, and 7-day adverse funding carry), estimated liquidation price, **safety multiple vs. 24h move**, daily/7-day USD carry drag, live **Solana L1 on-chain gate** check, **prediction-market event-risk cross-check**, and **safer peer Solana perp alternatives**.
 2. **Direct Solana Mainnet-Beta L1 RPC & Anchor Binary Account Decoding (`solana_onchain_perps_health`)**:
-   - Queries live Solana Mainnet-Beta `getSlot`, `getEpochInfo`, and `getMultipleAccounts` with **primary + backup public RPC failover** and **20s healthy edge caching**.
+   - Queries live Solana Mainnet-Beta `getSlot`, `getEpochInfo`, and `getMultipleAccounts` with **4-RPC public failover with soft cooldown, 2-round parallel batched reads (`<=10` accounts/call)**, and **45s healthy edge caching**.
    - Performs raw **Anchor binary byte decoding** of the **Jupiter JLP Pool** (`5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq`) `u128` `aumUsd` (`~$580M+`) and all **6 Custody accounts** (`SOL`, `ETH`, `WBTC`, `USDC`, `USDT`, `JupUSD`) alongside **SPL Token Vault** `u64` reserves and mint/pool cross-verification.
    - Verifies on-chain program liveness (`executable: true`) and state ownership for **Jupiter Perps** (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) and **Drift Protocol V2** (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH` + `5zpq7DvB6UdFFvpmBPspGPNfUGoBRRCE2HHg5u3gxcsN`), enforcing **Fail-Closed structured degradation (`preTradeGate: "BLOCK"`)** if all RPC endpoints fail or on-chain invariants trip.
 3. **Side-Aware 4-Factor Pre-Trade Radar (`perps_funding_radar` & `cross_market_divergence`)**:
@@ -103,7 +104,7 @@ curl -sS -X POST "https://solana-perps-pred-sentinel.yan8925298.workers.dev/api/
 curl -i -sS "https://solana-perps-pred-sentinel.yan8925298.workers.dev/api/pretrade-risk?symbol=SOL-PERP&side=LONG&leverage=5"
 ```
 
-### 3. Local Development & Verification (`50/50` Tests)
+### 3. Local Development & Verification (`52/52` Tests)
 
 ```bash
 npm install
