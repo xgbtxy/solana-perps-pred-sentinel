@@ -198,6 +198,20 @@ describe("Core Quantitative Math, Microstructure, Fallbacks & Solana Memo v2", (
     expect(cgRes.dataSource).toBe("live");
     expect(cgRes.markets[0].symbol).toBe("SOL-PERP");
 
+    // (c2) Drift + Bybit + CoinGecko down, Jupiter Perps alive -> Solana-native live tier
+    clearPerpsCache();
+    const jupOnly = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes("drift.trade") || u.includes("bybit.com") || u.includes("api.coingecko.com")) {
+        return new Response("blocked", { status: 403 });
+      }
+      return baseMock(input, init);
+    }) as typeof fetch;
+    const jupRes = await fetchSolanaPerps({}, jupOnly);
+    expect(jupRes.dataSource).toBe("live");
+    expect(jupRes.markets.find((m) => m.symbol === "SOL-PERP")?.venue).toContain("Jupiter Perps");
+    expect(jupRes.markets.every((m) => m.fundingRateHourly === 0)).toBe(true);
+
     // (d) Total outage / 429 across all upstreams -> graceful fixture_fallback
     clearPerpsCache();
     const all429 = (async () => new Response("too many requests", { status: 429 })) as typeof fetch;

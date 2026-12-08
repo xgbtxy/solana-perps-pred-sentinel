@@ -262,6 +262,32 @@ function parseCoinGeckoDerivatives(
   return out;
 }
 
+/** Last-resort live tier: Solana-native Jupiter Perps stats (borrow-fee model, so funding is reported as 0). */
+function buildJupiterNativeMarkets(
+  jupRefs: Record<string, { price: number; volume: number; change24h: number }>,
+): PerpMarketSnapshot[] {
+  const out: PerpMarketSnapshot[] = [];
+  for (const target of SOLANA_PERP_UNIVERSE) {
+    const jup = jupRefs[target.base];
+    if (!jup) continue;
+    out.push({
+      symbol: target.symbol,
+      baseAsset: target.base,
+      venue: "Jupiter Perps (borrow-fee model)",
+      solanaMint: target.mint,
+      markPriceUsd: jup.price,
+      oraclePriceUsd: jup.price,
+      solanaRefPriceUsd: jup.price,
+      fundingRateHourly: 0,
+      fundingIntervalHours: 1,
+      openInterestUsd: 0,
+      volume24hUsd: Math.max(0, jup.volume),
+      change24hPct: Number.isFinite(jup.change24h) ? jup.change24h : 0,
+    });
+  }
+  return out;
+}
+
 export async function fetchSolanaPerps(
   opts: { demo?: boolean } = {},
   fetcher: typeof fetch = fetch,
@@ -290,6 +316,10 @@ export async function fetchSolanaPerps(
   if (liveMarkets.length === 0) {
     const cgRaw = await fetchJsonWithTimeout<unknown>(COINGECKO_DERIVS_URL, fetcher, 3500);
     liveMarkets = parseCoinGeckoDerivatives(cgRaw, jupRefs);
+  }
+
+  if (liveMarkets.length === 0) {
+    liveMarkets = buildJupiterNativeMarkets(jupRefs);
   }
 
   if (liveMarkets.length > 0) {
