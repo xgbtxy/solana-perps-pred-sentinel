@@ -152,13 +152,14 @@ export function buildAccepts(
   price: string,
   resource: string,
   description: string,
+  baseFirst = false,
 ): PaymentRequirements[] {
   const primary = buildRequirements(env, price, resource, description);
   const secondary = buildBaseRequirements(env, price, resource, description);
   if (!secondary || normalizeNetworkId(primary.network) === normalizeNetworkId(secondary.network)) {
     return [primary];
   }
-  return [primary, secondary];
+  return baseFirst ? [secondary, primary] : [primary, secondary];
 }
 
 const FACILITATOR_TIMEOUT_MS = 8000;

@@ -893,9 +893,11 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     });
   }
 
-  const apiTool = API_ROUTES[url.pathname];
+  const isBaseFirstRoute = url.pathname.startsWith("/base/api/");
+  const normalizedApiPath = isBaseFirstRoute ? url.pathname.slice("/base".length) : url.pathname;
+  const apiTool = API_ROUTES[normalizedApiPath];
   if (apiTool) {
-    const allowGet = GET_AND_POST_API_ROUTES.has(url.pathname);
+    const allowGet = GET_AND_POST_API_ROUTES.has(normalizedApiPath);
     if (request.method !== "POST" && !(allowGet && request.method === "GET")) {
       return new Response("method not allowed", {
         status: 405,
@@ -904,7 +906,13 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     }
     const sampleQuery = url.searchParams.get("sample") === "true";
     const dryRun = isFreeDryRun(env);
-    const accepts = buildAccepts(env, PRICES[apiTool], request.url, `${SERVICE_NAME} tool ${apiTool}`);
+    const accepts = buildAccepts(
+      env,
+      PRICES[apiTool],
+      request.url,
+      `${SERVICE_NAME} tool ${apiTool}`,
+      isBaseFirstRoute,
+    );
 
     // 1. 402-before-validation: unpaid requests immediately receive HTTP 402 + PAYMENT-REQUIRED
     if (!sampleQuery && !dryRun && !hasPaymentHeader(request.headers)) {

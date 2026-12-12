@@ -1128,4 +1128,33 @@ describe("HTTP, x402 v2 Solana-USDC, Fail-Closed MCP, Glama A-Grade & Judge Term
       expect(res.headers.get("PAYMENT-RESPONSE"), c.label).toBeNull();
     }
   });
+
+  it("49. exposes Base-first accepts[] on /base/api/* aliases while preserving Solana-first on /api/*", async () => {
+    const rBaseFirst = await handle(
+      new Request("https://spp.test/base/api/pretrade-risk?symbol=SOL-PERP&side=LONG&leverage=5", {
+        method: "GET",
+      }),
+      ENV,
+    );
+    expect(rBaseFirst.status).toBe(402);
+    const bBaseFirst = (await rBaseFirst.json()) as {
+      accepts: Array<{ network: string; asset: string; payTo: string }>;
+    };
+    expect(bBaseFirst.accepts).toHaveLength(2);
+    expect(bBaseFirst.accepts[0]).toMatchObject({
+      network: BASE_MAINNET,
+      asset: BASE_USDC_ASSET,
+      payTo: DEFAULT_BASE_PAY_TO,
+    });
+    expect(bBaseFirst.accepts[1].network).toBe(SOLANA_MAINNET);
+
+    // Free sample also works on /base/api/pretrade-risk?sample=true
+    const rSample = await handle(
+      new Request("https://spp.test/base/api/pretrade-risk?symbol=SOL-PERP&side=LONG&leverage=5&sample=true", {
+        method: "GET",
+      }),
+      ENV,
+    );
+    expect(rSample.status).toBe(200);
+  });
 });
