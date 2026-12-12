@@ -5,8 +5,10 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "PAY_TO": "BZzBzvG71psSKW9GHovEQvdhoF6hRNVJe6yWEyjYP1k3",
+    "X402_BASE_PAY_TO": "0xdd816c84e34e1a4d28480ddd751224abc19be6c9",
+    "SOLANA_FEE_PAYER": "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww",
     "NETWORK": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-    "FACILITATOR_URL": "https://x402.org/facilitator",
+    "FACILITATOR_URL": "https://facilitator.payai.network",
     "FREE_DRY_RUN": "false"
   }
 }

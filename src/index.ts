@@ -26,11 +26,14 @@ import {
   type PaidTool,
 } from "./tools.js";
 import {
-  buildRequirements,
+  BASE_MAINNET,
+  BASE_USDC_ASSET,
+  buildAccepts,
   hasPaymentHeader,
   isFreeDryRun,
   paymentRequiredResponse,
   readPaymentHeader,
+  resolveBasePayTo,
   resolvePayTo,
   usdToAtomic,
   utf8ToBase64,
@@ -108,6 +111,13 @@ export function discoveryManifest(
   const safeOrigin = origin.replace(/\/$/, "");
   const network = env.NETWORK || SOLANA_MAINNET;
   const payTo = resolvePayTo(env);
+  const basePayTo = resolveBasePayTo(env);
+  const rails = [
+    { network, asset: SOLANA_USDC_MINT, payTo, primary: true },
+    ...(basePayTo && network !== BASE_MAINNET
+      ? [{ network: BASE_MAINNET, asset: BASE_USDC_ASSET, payTo: basePayTo, primary: false }]
+      : []),
+  ];
   const resources = Object.keys(API_ROUTES).map((path) => `${safeOrigin}${path}`);
 
   const endpoints: Record<string, unknown> = {
@@ -151,20 +161,23 @@ export function discoveryManifest(
       url: `${safeOrigin}/mcp`,
       priceUsd: "0.01-0.02",
       paid: true,
-      description: "Streamable HTTP MCP endpoint (free initialize/tools/list/sample_tools; x402 Solana USDC on paid tools)",
+      description:
+        "Streamable HTTP MCP endpoint (free initialize/tools/list/sample_tools; x402 Solana USDC primary + optional Base USDC on paid tools)",
     },
   };
 
   for (const [path, tool] of Object.entries(API_ROUTES)) {
     const allowGet = GET_AND_POST_API_ROUTES.has(path);
+    const endpointUrl = `${safeOrigin}${path}`;
     endpoints[path] = {
       method: allowGet ? "GET, POST" : "POST",
-      url: `${safeOrigin}${path}`,
+      url: endpointUrl,
       tool,
       paid: true,
       network,
       asset: SOLANA_USDC_MINT,
       payTo,
+      accepts: buildAccepts(env, PRICES[tool], endpointUrl, `${SERVICE_NAME} tool ${tool}`),
       priceUsd: PRICES[tool],
       priceAtomic: usdToAtomic(PRICES[tool]),
       description: TOOL_DESCRIPTIONS[tool],
@@ -178,6 +191,7 @@ export function discoveryManifest(
     network,
     asset: SOLANA_USDC_MINT,
     payTo,
+    rails,
     memoProgramId: MEMO_PROGRAM_ID,
     mcpEndpoint: "/mcp",
     mcpUrl: `${safeOrigin}/mcp`,
@@ -624,7 +638,10 @@ export function openApiSpec(origin: string, env: Env) {
             content: { "application/json": { schema: API_SCHEMAS[tool].res } },
           },
           "400": { description: "Invalid request JSON or out-of-range / disallowed query parameter" },
-          "402": { description: "Payment Required (x402 v2 Solana Mainnet USDC)" },
+          "402": {
+            description:
+              "Payment Required (x402 v2 Solana Mainnet USDC primary + optional Base Mainnet USDC eip155:8453 secondary rail)",
+          },
         },
       },
     };
@@ -650,7 +667,10 @@ export function openApiSpec(origin: string, env: Env) {
             content: { "application/json": { schema: API_SCHEMAS[tool].res } },
           },
           "400": { description: "Invalid or out-of-range query parameter" },
-          "402": { description: "Payment Required (x402 v2 Solana Mainnet USDC)" },
+          "402": {
+            description:
+              "Payment Required (x402 v2 Solana Mainnet USDC primary + optional Base Mainnet USDC eip155:8453 secondary rail)",
+          },
         },
       };
     }
@@ -715,7 +735,7 @@ function parsePretradeRiskQuery(url: URL): Record<string, unknown> {
 async function attachSettlement(
   res: Response,
   settle: (() => Promise<SettleResult>) | null,
-  reqSpec: PaymentRequirements | null,
+  reqSpec: PaymentRequirements | readonly PaymentRequirements[] | null,
 ): Promise<Response> {
   if (!settle) return res;
   const r = await settle();
@@ -884,16 +904,16 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     }
     const sampleQuery = url.searchParams.get("sample") === "true";
     const dryRun = isFreeDryRun(env);
-    const reqSpec = buildRequirements(env, PRICES[apiTool], request.url, `${SERVICE_NAME} tool ${apiTool}`);
+    const accepts = buildAccepts(env, PRICES[apiTool], request.url, `${SERVICE_NAME} tool ${apiTool}`);
 
     // 1. 402-before-validation: unpaid requests immediately receive HTTP 402 + PAYMENT-REQUIRED
     if (!sampleQuery && !dryRun && !hasPaymentHeader(request.headers)) {
-      return paymentRequiredResponse(reqSpec);
+      return paymentRequiredResponse(accepts);
     }
 
     // 2. Malformed payment header check before body / facilitator /verify
     if (!sampleQuery && !dryRun && !readPaymentHeader(request.headers)) {
-      return paymentRequiredResponse(reqSpec, "missing or malformed payment header");
+      return paymentRequiredResponse(accepts, "missing or malformed payment header");
     }
 
     // 3. Parse & validate parameters BEFORE calling facilitator /verify (zero facilitator/upstream waste on 400!)
@@ -926,11 +946,11 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
     }
 
-    // 4. Verify payment with facilitator when paid
+    // 4. Verify payment with facilitator when paid (fail-closed network match against accepts[])
     let settle: (() => Promise<SettleResult>) | null = null;
     if (!sampleQuery && !dryRun) {
-      const v = await verifyPayment(env, request.headers, reqSpec, fetcher);
-      if (!v.ok) return paymentRequiredResponse(reqSpec, v.error);
+      const v = await verifyPayment(env, request.headers, accepts, fetcher);
+      if (!v.ok) return paymentRequiredResponse(accepts, v.error);
       settle = v.settle;
     }
 
@@ -946,7 +966,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     } catch (err) {
       return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
     }
-    return attachSettlement(Response.json(out), settle, reqSpec);
+    return attachSettlement(Response.json(out), settle, accepts);
   }
 
   if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
@@ -965,15 +985,15 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   }
 
   let settle: (() => Promise<SettleResult>) | null = null;
-  let mcpReqSpec: PaymentRequirements | null = null;
+  let mcpAccepts: PaymentRequirements[] | null = null;
   const tool = paidToolOf(parsed);
   if (tool && !isFreeDryRun(env)) {
-    const reqSpec = buildRequirements(env, PRICES[tool], request.url, `${SERVICE_NAME} tool ${tool}`);
-    mcpReqSpec = reqSpec;
+    const accepts = buildAccepts(env, PRICES[tool], request.url, `${SERVICE_NAME} tool ${tool}`);
+    mcpAccepts = accepts;
 
     // 1. Unpaid MCP paid-tool call (single or batch) -> 402 before validation
     if (!hasPaymentHeader(request.headers)) {
-      return paymentRequiredResponse(reqSpec);
+      return paymentRequiredResponse(accepts);
     }
 
     // 2. Paid JSON-RPC batch -> fail-closed 400 -32600 with zero /verify & zero /settle
@@ -990,7 +1010,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
 
     // 3. Malformed payment header -> 402
     if (!readPaymentHeader(request.headers)) {
-      return paymentRequiredResponse(reqSpec, "missing or malformed payment header");
+      return paymentRequiredResponse(accepts, "missing or malformed payment header");
     }
 
     // 4. Validate single paid tool arguments BEFORE calling facilitator /verify
@@ -1008,9 +1028,9 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       );
     }
 
-    // 5. Facilitator /verify
-    const v = await verifyPayment(env, request.headers, reqSpec, fetcher);
-    if (!v.ok) return paymentRequiredResponse(reqSpec, v.error);
+    // 5. Facilitator /verify (fail-closed network match against accepts[])
+    const v = await verifyPayment(env, request.headers, accepts, fetcher);
+    if (!v.ok) return paymentRequiredResponse(accepts, v.error);
     settle = v.settle;
   }
 
@@ -1024,7 +1044,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   if (settle && !(await shouldSettleMcpResponse(res))) {
     return res;
   }
-  return attachSettlement(res, settle, mcpReqSpec);
+  return attachSettlement(res, settle, mcpAccepts);
 }
 
 export default {

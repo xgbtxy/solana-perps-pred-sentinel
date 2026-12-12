@@ -14,6 +14,7 @@ import {
 import { API_ROUTES, handle, type Env } from "../src/index";
 import { escapeHtml } from "../src/terminal";
 import { PRICES, SERVICE_NAME, SERVICE_VERSION } from "../src/tools";
+import { BASE_MAINNET, BASE_USDC_ASSET, DEFAULT_BASE_PAY_TO } from "../src/x402";
 
 const HDR = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 const rpc = (method: string, params?: unknown, id = 1) => ({ jsonrpc: "2.0", id, method, params });
@@ -863,5 +864,268 @@ describe("HTTP, x402 v2 Solana-USDC, Fail-Closed MCP, Glama A-Grade & Judge Term
     expect(report.guard.evaluatedSide).toBe("SHORT");
     expect(report.guard.verdict).toBe("SAFE");
     expect(report.liquidationMargin.leverageUtilizationStatus).toBe("WITHIN_SAFE_ENVELOPE");
+  });
+
+  it("46. advertises optional secondary Base USDC (eip155:8453) rail in accepts[] and /.well-known/x402 while keeping Solana accepts[0] 100% unchanged", async () => {
+    const r = await handle(new Request("https://spp.test/api/pretrade-risk", { method: "GET" }), ENV);
+    expect(r.status).toBe(402);
+    const body = (await r.json()) as {
+      x402Version: number;
+      accepts: Array<{
+        scheme: string;
+        network: string;
+        amount: string;
+        asset: string;
+        payTo: string;
+        extra: Record<string, unknown>;
+      }>;
+    };
+    expect(body.accepts).toHaveLength(2);
+    expect(body.accepts[0]).toMatchObject({
+      scheme: "exact",
+      network: SOLANA_MAINNET,
+      amount: "10000",
+      asset: SOLANA_USDC_MINT,
+      payTo: ENV.PAY_TO,
+      extra: { name: "USD Coin", decimals: 6, version: "2" },
+    });
+    expect(body.accepts[1]).toMatchObject({
+      scheme: "exact",
+      network: BASE_MAINNET,
+      amount: "10000",
+      asset: BASE_USDC_ASSET,
+      payTo: DEFAULT_BASE_PAY_TO,
+      extra: { name: "USD Coin", version: "2" },
+    });
+
+    // Custom X402_BASE_PAY_TO override + SOLANA_FEE_PAYER
+    const customBase = "0x1111111111111111111111111111111111111111";
+    const feePayer = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+    const rCustom = await handle(
+      new Request("https://spp.test/api/cross-market-divergence", { method: "POST" }),
+      { ...ENV, X402_BASE_PAY_TO: customBase, SOLANA_FEE_PAYER: feePayer },
+    );
+    const bCustom = (await rCustom.json()) as { accepts: Array<{ amount: string; payTo: string; extra: Record<string, unknown> }> };
+    expect(bCustom.accepts).toHaveLength(2);
+    expect(bCustom.accepts[0].extra.feePayer).toBe(feePayer);
+    expect(bCustom.accepts[1].amount).toBe("20000");
+    expect(bCustom.accepts[1].payTo).toBe(customBase);
+
+    // Optional disable via X402_BASE_PAY_TO=disabled
+    const rDisabled = await handle(
+      new Request("https://spp.test/api/pretrade-risk", { method: "GET" }),
+      { ...ENV, X402_BASE_PAY_TO: "disabled" },
+    );
+    const bDisabled = (await rDisabled.json()) as { accepts: unknown[] };
+    expect(bDisabled.accepts).toHaveLength(1);
+
+    // /.well-known/x402 keeps primary top-level Solana metadata while exposing dual-rail info
+    const wk = await handle(new Request("https://spp.test/.well-known/x402"), ENV);
+    const wkBody = (await wk.json()) as {
+      network: string;
+      asset: string;
+      payTo: string;
+      rails: Array<{ network: string; asset: string; payTo: string }>;
+    };
+    expect(wkBody.network).toBe(SOLANA_MAINNET);
+    expect(wkBody.asset).toBe(SOLANA_USDC_MINT);
+    expect(wkBody.rails).toHaveLength(2);
+    expect(wkBody.rails[1]).toMatchObject({
+      network: BASE_MAINNET,
+      asset: BASE_USDC_ASSET,
+      payTo: DEFAULT_BASE_PAY_TO,
+    });
+  });
+
+  it("47. matches Base USDC (eip155:8453 v2 & base v1) paymentPayload to accepts[1] in /verify & /settle across REST and MCP", async () => {
+    const verifyBodies: Array<Record<string, unknown>> = [];
+    const settleBodies: Array<Record<string, unknown>> = [];
+    const upstream = createFixtureFetch();
+    const dualFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.endsWith("/verify")) {
+        verifyBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ isValid: true });
+      }
+      if (u.endsWith("/settle")) {
+        settleBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ success: true, transaction: "0xbaseusdcsettlementtxhash0000000000000001" });
+      }
+      return upstream(input, init);
+    }) as unknown as typeof fetch;
+
+    const baseV2Header = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepted: {
+          scheme: "exact",
+          network: BASE_MAINNET,
+          amount: "10000",
+          asset: BASE_USDC_ASSET,
+          payTo: DEFAULT_BASE_PAY_TO.toUpperCase().replace("0X", "0x"),
+        },
+        payload: {
+          signature: "0xabcdef123456",
+          authorization: {
+            from: "0x2222222222222222222222222222222222222222",
+            to: DEFAULT_BASE_PAY_TO,
+            value: "10000",
+            validAfter: "0",
+            validBefore: "9999999999",
+            nonce: "0x0000000000000000000000000000000000000000000000000000000000000001",
+          },
+        },
+      }),
+    );
+
+    const restRes = await handle(
+      new Request("https://spp.test/api/pretrade-risk?symbol=ETH-PERP&side=LONG&leverage=3", {
+        method: "GET",
+        headers: { "PAYMENT-SIGNATURE": baseV2Header },
+      }),
+      ENV,
+      dualFetch,
+    );
+    expect(restRes.status).toBe(200);
+    expect(JSON.parse(atob(restRes.headers.get("PAYMENT-RESPONSE")!)).transaction).toBe(
+      "0xbaseusdcsettlementtxhash0000000000000001",
+    );
+    expect(verifyBodies).toHaveLength(1);
+    expect(settleBodies).toHaveLength(1);
+    expect(verifyBodies[0].paymentRequirements).toMatchObject({
+      network: BASE_MAINNET,
+      asset: BASE_USDC_ASSET,
+      payTo: DEFAULT_BASE_PAY_TO,
+      amount: "10000",
+    });
+    expect(settleBodies[0].paymentRequirements).toEqual(verifyBodies[0].paymentRequirements);
+
+    // MCP paid call with x402 v1 Base header
+    const baseV1Header = btoa(
+      JSON.stringify({
+        x402Version: 1,
+        scheme: "exact",
+        network: "base",
+        payload: {
+          signature: "0xabcdef9999",
+          authorization: {
+            from: "0x2222222222222222222222222222222222222222",
+            to: DEFAULT_BASE_PAY_TO,
+            value: "20000",
+          },
+        },
+      }),
+    );
+    const mcpRes = await handle(
+      postMcp(callTool("cross_market_divergence", { asset: "BTC" }), { "X-PAYMENT": baseV1Header }),
+      ENV,
+      dualFetch,
+    );
+    expect(mcpRes.status).toBe(200);
+    expect(mcpRes.headers.get("PAYMENT-RESPONSE")).toBeTruthy();
+    expect(verifyBodies).toHaveLength(2);
+    expect(verifyBodies[1].x402Version).toBe(1);
+    expect(verifyBodies[1].paymentRequirements).toMatchObject({
+      network: "base",
+      maxAmountRequired: "20000",
+      asset: BASE_USDC_ASSET,
+      payTo: DEFAULT_BASE_PAY_TO,
+    });
+  });
+
+  it("48. fails closed with HTTP 402 and zero /verify or /settle on unsupported, testnet, conflicting, or tampered paymentPayload rails", async () => {
+    const badPayloads: Array<{ label: string; payload: unknown; envOverride?: Env }> = [
+      {
+        label: "Base Sepolia testnet eip155:84532",
+        payload: { x402Version: 2, accepted: { network: "eip155:84532" }, payload: { signature: "0x12" } },
+      },
+      {
+        label: "Polygon eip155:137",
+        payload: { x402Version: 2, accepted: { network: "eip155:137" }, payload: { signature: "0x12" } },
+      },
+      {
+        label: "Solana Devnet",
+        payload: {
+          x402Version: 2,
+          accepted: { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" },
+          payload: { transaction: "AQAB" },
+        },
+      },
+      {
+        label: "Conflicting top-level vs accepted network",
+        payload: {
+          x402Version: 2,
+          network: SOLANA_MAINNET,
+          accepted: { network: BASE_MAINNET },
+          payload: { signature: "0x12" },
+        },
+      },
+      {
+        label: "Tampered accepted.payTo on Base rail",
+        payload: {
+          x402Version: 2,
+          accepted: {
+            network: BASE_MAINNET,
+            payTo: "0x9999999999999999999999999999999999999999",
+          },
+          payload: { signature: "0x12" },
+        },
+      },
+      {
+        label: "Underpaid accepted.amount on Base rail",
+        payload: {
+          x402Version: 2,
+          accepted: { network: BASE_MAINNET, amount: "100" },
+          payload: { signature: "0x12" },
+        },
+      },
+      {
+        label: "Tampered EIP-3009 authorization.to recipient",
+        payload: {
+          x402Version: 2,
+          accepted: { network: BASE_MAINNET },
+          payload: {
+            signature: "0x12",
+            authorization: { to: "0x9999999999999999999999999999999999999999", value: "10000" },
+          },
+        },
+      },
+      {
+        label: "Cross-rail Solana tx inside Base network header",
+        payload: {
+          x402Version: 2,
+          accepted: { network: BASE_MAINNET },
+          payload: { solanaTxBase64: "AQAB..." },
+        },
+      },
+      {
+        label: "EVM payload without network declaration",
+        payload: {
+          x402Version: 2,
+          payload: { signature: "0x1234", authorization: { to: DEFAULT_BASE_PAY_TO, value: "10000" } },
+        },
+      },
+      {
+        label: "Base rail disabled via X402_BASE_PAY_TO=disabled",
+        payload: { x402Version: 2, accepted: { network: BASE_MAINNET }, payload: { signature: "0x12" } },
+        envOverride: { ...ENV, X402_BASE_PAY_TO: "disabled" },
+      },
+    ];
+
+    for (const c of badPayloads) {
+      const spy = facilitatorAndUpstream(true);
+      const hdr = btoa(JSON.stringify(c.payload));
+      const res = await handle(
+        new Request("https://spp.test/api/pretrade-risk?symbol=SOL-PERP", {
+          method: "GET",
+          headers: { "PAYMENT-SIGNATURE": hdr },
+        }),
+        c.envOverride ?? ENV,
+        spy.f,
+      );
+      expect(res.status, c.label).toBe(402);
+      expect(spy.calls, `${c.label} must not call /verify or /settle`).toHaveLength(0);
+      expect(res.headers.get("PAYMENT-RESPONSE"), c.label).toBeNull();
+    }
   });
 });
